@@ -1,5 +1,25 @@
 ﻿# sqmPartitionTool — Changelog
 
+## [1.20.0.0] — 2026-12-11
+
+### AlwaysOn: automatic distribution to all replicas
+
+Before, the retention/extend job and registry changes had to be distributed to every node by hand
+(`-AllReplicas`, `Sync-sqmPartitionRegistry`). A forgotten node meant: no job, or an old registry,
+after a failover. This is now automatic when the instance belongs to an availability group
+(listener or any replica as `-SqlInstance`).
+
+- `New-sqmPartitionRetentionJob` / `New-sqmPartitionExtendJob`: create the job on EVERY replica and
+  sync the registry without `-AllReplicas`. New `-LocalOnly` switch restores the old single-instance
+  behaviour. `-AllReplicas` stays for compatibility (only adds a warning if there is no AG).
+- `Register-sqmPartitionTable`: after the registry MERGE the registry is synced to all replicas
+  (`Sync-sqmPartitionRegistry -NoDelete`, upsert only). A failed replica produces a warning. New `-LocalOnly`.
+- `Remove-sqmPartitionRegistration`: the same deactivate/purge statement is executed on all other
+  replicas (targeted, no full sync that could overwrite entries of other AGs). A failed replica
+  produces a warning, because that replica would keep applying retention after a failover. New `-LocalOnly`.
+- `Invoke-sqmPartitionRetention -WhatIf` (and the `-Confirm` prompt) now lists every partition that
+  would be removed (number, boundary, rows, MB); the result object has a new `Partitions` property.
+
 ## [1.19.1.0] — 2026-11-05
 
 ### Start menu entry for the GUI

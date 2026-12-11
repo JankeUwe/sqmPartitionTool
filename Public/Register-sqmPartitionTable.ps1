@@ -54,6 +54,10 @@
     gesetzt ist (eine nur geloeschte, nicht archivierte Partition braucht keine Kompression).
 .PARAMETER IsActive
     Ob die Tabelle von den Wartungs-Jobs beruecksichtigt wird. Standard: $true.
+.PARAMETER LocalOnly
+    AlwaysOn: Registry-Eintrag NICHT auf die anderen Replikate uebertragen. Standard: Gehoert -SqlInstance einer
+    Verfuegbarkeitsgruppe an, wird die Registry nach dem Eintragen automatisch auf alle Replikate abgeglichen
+    (Sync-sqmPartitionRegistry -NoDelete).
 .PARAMETER SqlCredential
     Optionales PSCredential.
 
@@ -136,6 +140,9 @@ function Register-sqmPartitionTable
 		[bool]$IsActive = $true,
 
 		[Parameter(Mandatory = $false)]
+		[switch]$LocalOnly,
+
+		[Parameter(Mandatory = $false)]
 		[System.Management.Automation.PSCredential]$SqlCredential
 	)
 
@@ -208,6 +215,20 @@ VALUES
 		$msg = "Fehler beim Registrieren von '$Schema.$Table': $($_.Exception.Message)"
 		Invoke-sqmLogging -Message $msg -FunctionName $functionName -Level "ERROR"
 		throw
+	}
+
+	# AlwaysOn: die Registry liegt in master und wird nicht repliziert - ohne Abgleich haette der neue
+	# Primary nach einem Failover den alten Stand (Tabelle unbekannt bzw. alte Retention). Daher wird
+	# automatisch auf alle Replikate uebertragen. -NoDelete: reiner Upsert, loescht nie Zeilen auf den Zielen.
+	if (-not $LocalOnly)
+	{
+		$syncParams = @{ SqlInstance = $SqlInstance; NoDelete = $true }
+		if ($SqlCredential) { $syncParams['SqlCredential'] = $SqlCredential }
+		$syncFailed = @(Sync-sqmPartitionRegistry @syncParams | Where-Object { $_.Status -like 'Failed*' })
+		foreach ($f in $syncFailed)
+		{
+			Write-Warning "Registry-Abgleich auf '$($f.TargetInstance)' fehlgeschlagen - Replikat hat den alten Stand! $($f.Status)"
+		}
 	}
 
 	$getParams = @{ SqlInstance = $SqlInstance; DatabaseName = $Database; SchemaName = $Schema; TableName = $Table }

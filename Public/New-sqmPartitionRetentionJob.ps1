@@ -28,10 +28,15 @@
 .PARAMETER JobCategory
     Job-Kategorie. Standard: 'Database Maintenance'.
 .PARAMETER AllReplicas
-    AlwaysOn: legt den Job auf JEDEM Replikat der Verfuegbarkeitsgruppe(n) von -SqlInstance an
-    (-SqlInstance darf der Listener sein) und gleicht danach die Registry per
-    Sync-sqmPartitionRegistry auf alle Replikate ab. Das Skript wird per \\<Host>\C$ auf die anderen Hosts kopiert (dort muessen sqmPartitionTool, sqmSQLTool und dbatools installiert sein) und ueberspringt Datenbanken, die lokal nicht ONLINE/READ_WRITE sind - effektiv arbeitet nur der aktuelle Primary. Ohne AlwaysOn wird der Schalter mit
-    Warnung ignoriert.
+    Nur noch aus Kompatibilitaetsgruenden vorhanden: AlwaysOn wird automatisch erkannt (siehe -LocalOnly).
+    Mit -AllReplicas wird zusaetzlich gewarnt, wenn -SqlInstance keiner Verfuegbarkeitsgruppe angehoert.
+.PARAMETER LocalOnly
+    Legt den Job NUR auf -SqlInstance an. Ohne diesen Schalter gilt: Gehoert -SqlInstance einer
+    AlwaysOn-Verfuegbarkeitsgruppe an (auch ueber den Listener), wird der Job automatisch auf JEDEM
+    Replikat angelegt und danach die Registry per Sync-sqmPartitionRegistry (-NoDelete) auf alle
+    Replikate abgeglichen. Das Skript/die Prozedur ueberspringt Datenbanken, die lokal nicht
+    ONLINE/READ_WRITE sind - effektiv arbeitet nur der aktuelle Primary. Ohne AlwaysOn hat der
+    Schalter keine Wirkung.
 .PARAMETER Update
     Ueberschreibt einen bestehenden Job gleichen Namens.
 .PARAMETER SqlCredential
@@ -76,6 +81,9 @@ function New-sqmPartitionRetentionJob
 		[switch]$AllReplicas,
 
 		[Parameter(Mandatory = $false)]
+		[switch]$LocalOnly,
+
+		[Parameter(Mandatory = $false)]
 		[switch]$Update,
 
 		[Parameter(Mandatory = $false)]
@@ -89,10 +97,11 @@ function New-sqmPartitionRetentionJob
 	$connParams = @{ SqlInstance = $SqlInstance }
 	if ($SqlCredential) { $connParams['SqlCredential'] = $SqlCredential }
 
-	# AlwaysOn: Job auf JEDEM Replikat anlegen (Jobs und die Registry in master werden von AlwaysOn
+	# AlwaysOn (automatisch, wenn die Instanz einer Verfuegbarkeitsgruppe angehoert; -LocalOnly schaltet
+	# das ab): Job auf JEDEM Replikat anlegen (Jobs und die Registry in master werden von AlwaysOn
 	# nicht repliziert; nach einem Failover waere sonst kein Job auf dem neuen Primary vorhanden).
 	# Prozedur/Skript pruefen selbst, ob die Datenbank lokal schreibbar ist (nur der Primary arbeitet).
-	if ($AllReplicas)
+	if (-not $LocalOnly)
 	{
 		$modAg = Get-Module -Name sqmPartitionTool
 		$rp = @{ SqlInstance = $SqlInstance }
@@ -100,13 +109,13 @@ function New-sqmPartitionRetentionJob
 		$replicaNames = @(& $modAg { param($p) Get-sqmAgReplica @p } $rp | Select-Object -ExpandProperty ReplicaServerName -Unique)
 		if ($replicaNames.Count -eq 0)
 		{
-			Invoke-sqmLogging -Message "'$SqlInstance' gehoert keiner Verfuegbarkeitsgruppe an - -AllReplicas wird ignoriert, Job nur auf dieser Instanz." -FunctionName $functionName -Level "WARNING"
+			Invoke-sqmLogging -Message "'$SqlInstance' gehoert keiner Verfuegbarkeitsgruppe an - kein AlwaysOn - Job nur auf dieser Instanz." -FunctionName $functionName -Level $(if ($AllReplicas) { 'WARNING' } else { 'INFO' })
 		}
 		else
 		{
 			$replicaResults = foreach ($replica in $replicaNames)
 			{
-				$jp = @{ SqlInstance = $replica; JobName = $JobName; ScheduleTime = $ScheduleTime; JobCategory = $JobCategory; Update = $Update }
+				$jp = @{ LocalOnly = $true; SqlInstance = $replica; JobName = $JobName; ScheduleTime = $ScheduleTime; JobCategory = $JobCategory; Update = $Update }
 				$jp['ScheduleDay'] = $ScheduleDay
 				if ($SqlCredential) { $jp['SqlCredential'] = $SqlCredential }
 				if ($EnableException) { $jp['EnableException'] = $true }

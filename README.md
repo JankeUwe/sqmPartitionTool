@@ -72,10 +72,10 @@ Invoke-sqmTablePartitionConversion -SqlInstance "SQL01" -Database "Sales" `
 New-sqmPartitionExtendJob -SqlInstance "SQL01"
 New-sqmPartitionRetentionJob -SqlInstance "SQL01"
 
-# AlwaysOn: Jobs auf allen Replikaten anlegen, Registry abgleichen
-New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01" -AllReplicas
-New-sqmPartitionRetentionJob -SqlInstance "AGLISTENER01" -AllReplicas
-Sync-sqmPartitionRegistry    -SqlInstance "AGLISTENER01"
+# AlwaysOn: wird automatisch erkannt - Job auf allen Replikaten, Registry-Abgleich inklusive
+# (-LocalOnly = nur diese Instanz)
+New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01"
+New-sqmPartitionRetentionJob -SqlInstance "AGLISTENER01"
 
 # Partitionierung wieder entfernen (erst ansehen, dann ausfuehren)
 Remove-sqmTablePartitioning -SqlInstance "SQL01" -Database "Sales" `

@@ -20,6 +20,10 @@
     Tabellenname.
 .PARAMETER Purge
     Loescht den Registry-Eintrag vollstaendig statt nur IsActive=0 zu setzen.
+.PARAMETER LocalOnly
+    AlwaysOn: Aenderung NICHT auf die anderen Replikate uebertragen. Standard: Gehoert -SqlInstance einer
+    Verfuegbarkeitsgruppe an, wird dieselbe Deaktivierung/Loeschung auf allen Replikaten ausgefuehrt - sonst wuerde
+    ein Replikat nach einem Failover die Retention weiter anwenden.
 .PARAMETER SqlCredential
     Optionales PSCredential.
 
@@ -53,6 +57,9 @@ function Remove-sqmPartitionRegistration
 		[switch]$Purge,
 
 		[Parameter(Mandatory = $false)]
+		[switch]$LocalOnly,
+
+		[Parameter(Mandatory = $false)]
 		[System.Management.Automation.PSCredential]$SqlCredential
 	)
 
@@ -77,6 +84,31 @@ function Remove-sqmPartitionRegistration
 	try
 	{
 		Invoke-DbaQuery @connParams -Database master -Query $sql -ErrorAction Stop
+
+		# AlwaysOn: dieselbe Aenderung gezielt auf allen anderen Replikaten ausfuehren (kein Voll-Abgleich -
+		# der koennte Eintraege anderer Verfuegbarkeitsgruppen ueberschreiben). Fehler sind laut (Warning).
+		if (-not $LocalOnly)
+		{
+			$modAg = Get-Module -Name sqmPartitionTool
+			$rp = @{ SqlInstance = $SqlInstance }
+			if ($SqlCredential) { $rp['SqlCredential'] = $SqlCredential }
+			$others = @(& $modAg { param($p) Get-sqmAgReplica @p } $rp | Where-Object { -not $_.IsLocal } | Select-Object -ExpandProperty ReplicaServerName -Unique)
+			foreach ($replica in $others)
+			{
+				try
+				{
+					$tp = @{ SqlInstance = $replica }
+					if ($SqlCredential) { $tp['SqlCredential'] = $SqlCredential }
+					Invoke-DbaQuery @tp -Database master -Query $sql -ErrorAction Stop -EnableException
+					Invoke-sqmLogging -Message "$action - auf Replikat '$replica' uebertragen." -FunctionName $functionName -Level "INFO"
+				}
+				catch
+				{
+					Write-Warning "Uebertragung auf Replikat '$replica' fehlgeschlagen - dort ist die Registrierung noch aktiv! $($_.Exception.Message)"
+					Invoke-sqmLogging -Message "Uebertragung auf '$replica' fehlgeschlagen: $($_.Exception.Message)" -FunctionName $functionName -Level "ERROR"
+				}
+			}
+		}
 		Invoke-sqmLogging -Message "$action - erfolgreich." -FunctionName $functionName -Level "INFO"
 	}
 	catch

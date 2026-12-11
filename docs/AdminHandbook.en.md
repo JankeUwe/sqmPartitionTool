@@ -8,7 +8,7 @@ Audience: SQL Server DBAs who operate the tool (not the development of the modul
 version history see [CHANGELOG.md](../CHANGELOG.md), for a short overview see [README.md](../README.md).
 The German edition of this handbook is [AdminHandbuch.md](AdminHandbuch.md).
 
-As of: 2026-11-05, sqmPartitionTool 1.19.1.0 (with sqmDataTransfer 0.1.23.0).
+As of: 2026-12-11, sqmPartitionTool 1.20.0.0 (with sqmDataTransfer 0.1.23.0).
 
 ---
 
@@ -193,7 +193,8 @@ using the same SWITCH PARTITION + MERGE RANGE logic as above (`Invoke-sqmPartiti
 it), optionally with `-ArchiveDatabaseName` for a copy before removal. Needs **no** prior
 registration: the boundary values of each partition are read and evaluated directly. A single
 confirmation prompt for the whole run (shows the number of affected partitions up front), not one
-per partition. `-WhatIf` shows how many partitions would be affected without changing anything.
+per partition. `-WhatIf` lists every affected partition (number, boundary, rows, MB) without changing anything;
+the same list is shown in the `-Confirm` prompt and in the result object (`Partitions`).
 
 ---
 
@@ -205,17 +206,18 @@ primary:
 
 | Topic | Problem if ignored | Solution in the module |
 |---|---|---|
-| SQL Agent jobs | Jobs live in `msdb`, not in the AG. After a failover the new primary has no job. | `-AllReplicas` creates the job on **every** replica. |
-| Registry `master.dbo.sqm_PartitionRegistry` | `master` is not part of the AG. The new primary has no registry or an outdated one, and both jobs run into the void. | `Sync-sqmPartitionRegistry` copies the registry to all replicas (`-AllReplicas` calls it automatically). |
+| SQL Agent jobs | Jobs live in `msdb`, not in the AG. After a failover the new primary has no job. | The `New-...Job` functions detect AlwaysOn **automatically** and create the job on **every** replica (`-LocalOnly` turns this off). |
+| Registry `master.dbo.sqm_PartitionRegistry` | `master` is not part of the AG. The new primary has no registry or an outdated one, and both jobs run into the void. | `Register-sqmPartitionTable`, `Remove-sqmPartitionRegistration` and the job functions copy the registry to all replicas **automatically** (`-LocalOnly` turns this off). `Sync-sqmPartitionRegistry` remains for manual corrections. |
 | DDL (SPLIT/MERGE/SWITCH) | On a secondary the database is not writable, the job would end with an error. | `sqm_ExtendPartitionWindow` and the retention sweep **skip** databases that are not locally `ONLINE` and `READ_WRITE`. The job succeeds on a secondary, only the current primary works. |
 | `ADD FILE` (new filegroups) | The file is created on the secondaries via the log **at the identical path**. If the directory is missing there, the database is suspended on that secondary. | `New-sqmPartitionFilegroupPlan` (and with it conversion and copy) checks the directory on all replicas beforehand and aborts. |
 
-**1. Set up the jobs on all replicas** (against the listener or any node):
+**1. Set up the jobs on all replicas** (against the listener or any node). It is **one** call, not a
+walk through the nodes; AlwaysOn is detected automatically:
 
 ```powershell
-New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01" -AllReplicas -WhatIf   # preview
-New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01" -AllReplicas
-New-sqmPartitionRetentionJob -SqlInstance "AGLISTENER01" -AllReplicas
+New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01" -WhatIf   # preview: one entry per replica
+New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01"
+New-sqmPartitionRetentionJob -SqlInstance "AGLISTENER01"
 ```
 
 - The replicas are determined from `sys.availability_replicas` of all availability groups of the
@@ -226,14 +228,19 @@ New-sqmPartitionRetentionJob -SqlInstance "AGLISTENER01" -AllReplicas
 - The retention job copies the sweep script via `\\<Host>\C$` into the module folder of the other
   hosts. `sqmPartitionTool`, `sqmSQLTool` and `dbatools` must be installed there (section 2), and
   the executing account needs access to the admin share.
-- Without AlwaysOn, `-AllReplicas` is ignored with a warning and the job is created only on the
-  given instance.
-- **Without `-AllReplicas`** the job is created only on the given instance. With the listener as
-  `-SqlInstance` that is the current primary, after a failover the job is missing on the new one.
+- Without AlwaysOn the job is created only on the given instance. `-AllReplicas` is only accepted
+  for compatibility (warning if there is no AG).
+- **`-LocalOnly`** deliberately creates the job only on the given instance (e.g. configuring a
+  single node). With the listener as `-SqlInstance` that is the current primary, after a failover
+  the job is missing on the new one.
 
-**2. Sync the registry after every change.** `Register-sqmPartitionTable`,
-`Remove-sqmPartitionRegistration` and the conversion write only to the registry of the connected
-instance. Afterwards:
+**2. Registry sync.** It runs **automatically**: `Register-sqmPartitionTable` copies the entry to
+all replicas with `Sync-sqmPartitionRegistry -NoDelete` (upsert only), `Remove-sqmPartitionRegistration`
+runs the same deactivate/delete targeted on all other replicas (otherwise a replica would keep
+applying retention after a failover), and the job functions sync at the end. If a replica fails, a
+**warning** names it. `-LocalOnly` turns the transfer off. The conversion
+(`Invoke-sqmTablePartitionConversion`) writes only to the registry of the connected instance; sync
+manually afterwards. Manually:
 
 ```powershell
 Sync-sqmPartitionRegistry -SqlInstance "AGLISTENER01" -WhatIf
@@ -268,9 +275,9 @@ current primary. Against a secondary they fail on the write-protected database.
 - The **archive database** (`-ArchiveDatabaseName`) must be on the same instance. It should itself
   be a member of the availability group, or exist under the same name on every node, otherwise
   archiving fails after a failover.
-- The registry sync is **manual** (or happens when the jobs are created with `-AllReplicas`), not
-  continuous. Anyone who registers often calls `Sync-sqmPartitionRegistry` at the end of their own
-  script.
+- The registry sync happens **on every change made through the module functions**, it is not
+  continuous. Changes made directly in SQL in `master` or by the conversion are not detected; run
+  `Sync-sqmPartitionRegistry` afterwards.
 - Verification status: the skip logic (READ_ONLY database in the T-SQL procedure and in the sweep
   script), the registry sync (insert, update, delete, `-NoDelete`, apostrophes in names) and the
   behavior on an instance without AlwaysOn were tested in the lab. Replica detection and the path
@@ -691,7 +698,8 @@ version and load path.
   of low load.
 - **After a failover the jobs process no tables** (registry empty or outdated): `master` is not
   replicated by AlwaysOn. Run `Sync-sqmPartitionRegistry` from the former primary or the listener,
-  and create jobs with `-AllReplicas` in future (section 4a).
+  and in future create jobs and registrations through the module functions, which handle AlwaysOn
+  automatically (section 4a).
 - **Job on the secondary "succeeds" but does nothing:** intended, databases that are not locally
   ONLINE/READ_WRITE are skipped. The line `uebersprungen (nicht schreibbar/Secondary)` in the job
   output proves it.
@@ -699,7 +707,7 @@ version and load path.
   does not exist on all replicas of the availability group) when creating filegroups: create the
   directory on the named replicas (same path, rights for the SQL service account). Otherwise
   `ADD FILE` would suspend the database there.
-- **`New-sqmPartitionRetentionJob -AllReplicas`: script cannot be copied:** access to
+- **`New-sqmPartitionRetentionJob`: script cannot be copied (AlwaysOn):** access to
   `\\<Host>\C$` is missing or `sqmPartitionTool` is not installed on the host.
 - **Remove-sqmTablePartitioning: "Platzpruefung ... nur X MB verfuegbar"** (space check, only X MB
   available): the target filegroup is too small. Enlarge the file/allow autogrowth, use another

@@ -144,29 +144,44 @@ function Invoke-sqmPartitionRetention
 
 		# Vorab-Zaehlung fuer EINE ShouldProcess-Rueckfrage (statt einer pro Partition) - die letzte
 		# Partition (Zukunfts-Catch-All) wird nie mitgezaehlt/entfernt, siehe Invoke-sqmPartitionArchive.
-		$toRemove = 0
+		# $plan = die konkret betroffenen Partitionen (fuer -WhatIf/-Confirm und das Ergebnisobjekt).
+		$plan = [System.Collections.Generic.List[PSCustomObject]]::new()
 		for ($i = 0; $i -lt $status.Count - 1; $i++)
 		{
-			if ((_BoundaryToDate $status[$i].UpperBoundaryValue) -gt $cutoff) { break }
-			$toRemove++
+			$boundaryDate = _BoundaryToDate $status[$i].UpperBoundaryValue
+			if ($boundaryDate -gt $cutoff) { break }
+			$plan.Add([PSCustomObject]@{
+					PartitionNumber = [int]$status[$i].PartitionNumber
+					UpperBoundary   = $status[$i].UpperBoundaryValue
+					BoundaryDate    = $boundaryDate
+					Rows            = [int64]$status[$i].RowsInPartition
+					SizeMB          = $status[$i].SizeMB
+				})
 		}
+		$toRemove = $plan.Count
 
 		if ($toRemove -eq 0)
 		{
 			Invoke-sqmLogging -Message "'$Schema.$Table': keine Partition aelter als $($cutoff.ToString('yyyy-MM-dd')) ($RetentionValue $RetentionUnit) - nichts zu tun." -FunctionName $functionName -Level "INFO"
 			return [PSCustomObject]@{
 				SchemaName = $Schema; TableName = $Table; Cutoff = $cutoff
-				PartitionsRemoved = 0; RowsRemoved = 0; ArchivedRows = 0; Results = @(); Status = 'NothingToDo'
+				PartitionsRemoved = 0; RowsRemoved = 0; ArchivedRows = 0; Results = @(); Partitions = @(); Status = 'NothingToDo'
 			}
 		}
 
+		$planText = ($plan | ForEach-Object {
+				"  Partition {0,4}  Boundary {1,-10}  {2,15:N0} Zeilen  {3,10} MB" -f $_.PartitionNumber, $_.UpperBoundary, $_.Rows, $_.SizeMB
+			}) -join [Environment]::NewLine
 		$action = "$toRemove Partition(en) von '$Schema.$Table' aelter als $($cutoff.ToString('yyyy-MM-dd')) ($RetentionValue $RetentionUnit) entfernen" +
-		$(if ($ArchiveDatabaseName) { " (mit Archivierung nach '$ArchiveDatabaseName.$ArchiveSchemaName.$Table')" } else { '' })
+		$(if ($ArchiveDatabaseName) { " (mit Archivierung nach '$ArchiveDatabaseName.$ArchiveSchemaName.$Table')" } else { '' }) +
+		[Environment]::NewLine + $planText
 		if (-not $PSCmdlet.ShouldProcess($Database, $action))
 		{
+			# Bei -WhatIf zusaetzlich als Tabelle ausgeben (der ShouldProcess-Text geht nur an den Host).
+			if ($WhatIfPreference) { $plan | Format-Table -AutoSize | Out-String | Write-Host }
 			return [PSCustomObject]@{
 				SchemaName = $Schema; TableName = $Table; Cutoff = $cutoff
-				PartitionsRemoved = 0; RowsRemoved = 0; ArchivedRows = 0; Results = @(); Status = 'WhatIf'
+				PartitionsRemoved = 0; RowsRemoved = 0; ArchivedRows = 0; Results = @(); Partitions = $plan; Status = 'WhatIf'
 			}
 		}
 		Invoke-sqmLogging -Message $action -FunctionName $functionName -Level "INFO"
@@ -223,6 +238,7 @@ function Invoke-sqmPartitionRetention
 			RowsRemoved       = [int64](($results | Measure-Object -Property RowsRemoved -Sum).Sum)
 			ArchivedRows      = [int64](($results | Measure-Object -Property ArchivedRows -Sum).Sum)
 			Results           = $results
+			Partitions        = $plan
 			Status            = 'Success'
 		}
 	}
