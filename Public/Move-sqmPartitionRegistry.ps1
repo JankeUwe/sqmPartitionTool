@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Bringt Registry-Eintraege in die richtige Registry-Datenbank (Uebernahme aus master).
 

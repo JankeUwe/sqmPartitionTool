@@ -1,4 +1,4 @@
-<#
+﻿<#
     Private Helfer fuer die Registry-Datenbank(en).
 
     Regel: Die Registry einer Benutzerdatenbank liegt in einer eigenen Datenbank mit derselben
