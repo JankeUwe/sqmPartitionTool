@@ -8,7 +8,7 @@ Audience: SQL Server DBAs who operate the tool (not the development of the modul
 version history see [CHANGELOG.md](../CHANGELOG.md), for a short overview see [README.md](../README.md).
 The German edition of this handbook is [AdminHandbuch.md](AdminHandbuch.md).
 
-As of: 2026-12-11, sqmPartitionTool 1.20.0.0 (with sqmDataTransfer 0.1.23.0).
+As of: 2026-12-19, sqmPartitionTool 1.20.1.0 (with sqmDataTransfer 0.1.23.0).
 
 ---
 
@@ -189,8 +189,9 @@ Invoke-sqmPartitionRetention -SqlInstance "SQL01" -Database "Sales" -Schema "dbo
 ```
 
 Immediately removes all partitions older than the given cutoff (here: 120 months = 10 years),
-using the same SWITCH PARTITION + MERGE RANGE logic as above (`Invoke-sqmPartitionArchive` behind
-it), optionally with `-ArchiveDatabaseName` for a copy before removal. Needs **no** prior
+using the same logic as above (`Invoke-sqmPartitionArchive` behind it): without an archive via
+`TRUNCATE TABLE ... WITH (PARTITIONS)` + `MERGE RANGE` (SWITCH only before SQL Server 2016 and for
+replicated or CDC tables), optionally with `-ArchiveDatabaseName` for a copy before removal. Needs **no** prior
 registration: the boundary values of each partition are read and evaluated directly. A single
 confirmation prompt for the whole run (shows the number of affected partitions up front), not one
 per partition. `-WhatIf` lists every affected partition (number, boundary, rows, MB) without changing anything;

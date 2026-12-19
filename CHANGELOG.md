@@ -1,5 +1,16 @@
 ﻿# sqmPartitionTool — Changelog
 
+## [1.20.1.0] — 2026-12-19
+
+### Retention without archive uses TRUNCATE; SWITCH with compressed partitions fixed
+
+- Fix: `Invoke-sqmPartitionArchive` / `Invoke-sqmPartitionRetention` / retention job failed with
+  `SWITCH PARTITION ... different values for the DATA_COMPRESSION option` on ROW/PAGE compressed
+  partitions. The staging table now takes over the compression of the source partition.
+- Without an archive database the partition is emptied with `TRUNCATE TABLE ... WITH (PARTITIONS (n))`
+  (no staging table, no SWITCH), then `MERGE RANGE` as before. SQL Server older than 2016 and
+  replicated or CDC tables keep using SWITCH.
+
 ## [1.20.0.0] — 2026-12-11
 
 ### AlwaysOn: automatic distribution to all replicas

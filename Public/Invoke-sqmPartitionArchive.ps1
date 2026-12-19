@@ -9,7 +9,11 @@
     durchgeht. Nuetzlich fuer Tests, einmalige Bereinigungen oder um vor dem Einrichten des
     automatischen Jobs den Ablauf an einer echten Partition zu pruefen.
 
-    Ablauf (immer in dieser Reihenfolge - SWITCH vor MERGE, niemals umgekehrt):
+    Ohne -ArchiveDatabaseName werden die Daten direkt per TRUNCATE TABLE ... WITH (PARTITIONS (n))
+    geloescht und danach die Boundary per MERGE RANGE entfernt (Schritte 2-5 entfallen). Ausnahme:
+    SQL Server aelter als 2016 sowie replizierte oder CDC-Tabellen - dort laeuft der SWITCH-Weg.
+
+    Ablauf mit Archiv (immer in dieser Reihenfolge - SWITCH vor MERGE, niemals umgekehrt):
     1. Test-sqmPartitionIndexAlignment - blockiert bei nicht ausgerichteten Indizes.
     2. Staging-Tabelle mit identischer Struktur auf demselben Filegroup wie die Zielpartition
        anlegen (falls nicht vorhanden).
@@ -130,7 +134,7 @@ function Invoke-sqmPartitionArchive
 		if (-not $alignment.AllAligned)
 		{
 			$names = ($alignment.NonAlignedIndexes | ForEach-Object { $_.IndexName }) -join ', '
-			throw "'$Schema.$Table' hat nicht partitionsausgerichtete Indizes ($names) - SWITCH PARTITION nicht moeglich. Indizes zuerst auf das Partition Scheme umbauen oder entfernen."
+			throw "'$Schema.$Table' hat nicht partitionsausgerichtete Indizes ($names) - TRUNCATE/SWITCH PARTITION nicht moeglich. Indizes zuerst auf das Partition Scheme umbauen oder entfernen."
 		}
 
 		# 2. Zu entfernende Partition bestimmen ---------------------------------------------------
@@ -153,151 +157,179 @@ function Invoke-sqmPartitionArchive
 		}
 
 		$rowsToMove = $targetPartition.RowsInPartition
+
+		# Ohne Archiv genuegt TRUNCATE ... WITH (PARTITIONS) - ab SQL Server 2016, nicht bei
+		# replizierten oder CDC-Tabellen (dort bleibt es beim SWITCH).
+		$useTruncate = $false
+		if (-not $ArchiveDatabaseName)
+		{
+			$truncQuery = "SELECT ISNULL(CAST(SERVERPROPERTY('ProductMajorVersion') AS INT), 0) AS Major, " +
+			"CAST(is_replicated | is_merge_published | is_tracked_by_cdc AS INT) AS Blocked " +
+			"FROM sys.tables WHERE object_id = OBJECT_ID(N'[$Schema].[$Table]')"
+			$truncInfo = Invoke-DbaQuery @connParams -Query $truncQuery -As PSObject -ErrorAction Stop -EnableException | Select-Object -First 1
+			$useTruncate = ($truncInfo.Major -ge 13 -and $truncInfo.Blocked -eq 0)
+		}
+
 		$action = "Partition $PartitionNumber von '$Schema.$Table' ($rowsToMove Zeile(n)) entfernen" +
+		$(if ($useTruncate) { ' (TRUNCATE)' } else { '' }) +
 		$(if ($ArchiveDatabaseName) { " und nach '$ArchiveDatabaseName.$ArchiveSchemaName.$Table' archivieren" } else { '' })
 
 		if (-not $PSCmdlet.ShouldProcess($Database, $action)) { return }
 
 		Invoke-sqmLogging -Message $action -FunctionName $functionName -Level "INFO"
 
-		# 3. Staging-Tabelle auf demselben Filegroup anlegen --------------------------------------
-		# Staging-Tabelle wird direkt auf dem Filegroup der Zielpartition angelegt (Pflicht fuer
-		# SWITCH PARTITION - Quelle und Ziel muessen auf demselben Filegroup liegen). Spaltenliste
-		# wird aus sys.columns nachgebildet, damit die Tabelle explizit per CREATE TABLE ... ON
-		# [Filegroup] entstehen kann (SELECT INTO ohne ON-Klausel legt immer auf PRIMARY an).
-		$stagingTable = "${Table}_sqmStage_$PartitionNumber"
-		Invoke-DbaQuery @connParams -Query "IF OBJECT_ID(N'[$Schema].[$stagingTable]') IS NOT NULL DROP TABLE [$Schema].[$stagingTable];" -ErrorAction Stop -EnableException
-
-		# Spalten + Indizes/PK/UNIQUE nachbilden - Pflicht fuer SWITCH PARTITION, das fuer JEDEN
-		# Index der Quelle einen strukturell identischen Index auf dem Ziel verlangt, alle auf
-		# demselben Filegroup wie die Zielpartition (siehe Get-sqmTableDefinitionSql fuer Details/
-		# Begruendung der IDENTITY-/Constraint-Sonderfaelle).
-		$defParams = @{
-			SqlInstance   = $SqlInstance
-			Database      = $Database
-			Schema        = $Schema
-			Table         = $Table
-			TargetTable   = $stagingTable
-			FilegroupName = $targetPartition.FilegroupName
-		}
-		if ($SqlCredential) { $defParams['SqlCredential'] = $SqlCredential }
-		$tableDef = Get-sqmTableDefinitionSql @defParams -EnableException
-
-		Invoke-DbaQuery @connParams -Query $tableDef.CreateTableSql -ErrorAction Stop -EnableException
-		foreach ($idxDdl in $tableDef.IndexSql)
-		{
-			Invoke-DbaQuery @connParams -Query $idxDdl -ErrorAction Stop -EnableException
-		}
-		# Quelle ist Heap -> Staging-Tabelle bleibt ebenfalls Heap (bereits korrekt auf dem
-		# Zielfilegroup angelegt, kein weiterer Schritt noetig).
-
-		# 4. SWITCH PARTITION (Metadaten-Operation) ------------------------------------------------
-		$switchDdl = "ALTER TABLE [$Schema].[$Table] SWITCH PARTITION $PartitionNumber TO [$Schema].[$stagingTable];"
-		try
-		{
-			Invoke-DbaQuery @connParams -Query $switchDdl -ErrorAction Stop -EnableException
-		}
-		catch
-		{
-			Invoke-DbaQuery @connParams -Query "DROP TABLE IF EXISTS [$Schema].[$stagingTable];" -ErrorAction SilentlyContinue
-			throw "SWITCH PARTITION fehlgeschlagen: $($_.Exception.Message)"
-		}
-		Invoke-sqmLogging -Message "Partition $PartitionNumber per SWITCH in '$stagingTable' verschoben." -FunctionName $functionName -Level "INFO"
-
-		# 5. Optional archivieren -------------------------------------------------------------------
 		$archivedRows = 0
-		if ($ArchiveDatabaseName)
+		if ($useTruncate)
 		{
-			$archTableExistsQuery = "SELECT 1 FROM [$ArchiveDatabaseName].sys.tables t JOIN [$ArchiveDatabaseName].sys.schemas s ON s.schema_id = t.schema_id WHERE s.name = N'$ArchiveSchemaName' AND t.name = N'$Table'"
-			$archExists = Invoke-DbaQuery @connParams -Query $archTableExistsQuery -ErrorAction Stop -EnableException
-			if (-not $archExists)
+			# 3. Ohne Archiv werden die Daten ohnehin verworfen: Partition direkt leeren. Kein
+			# Staging/SWITCH und damit auch keine Anforderung an eine identische Zielstruktur
+			# (Kompression, Filegroup, Indizes).
+			Invoke-DbaQuery @connParams -Query "TRUNCATE TABLE [$Schema].[$Table] WITH (PARTITIONS ($PartitionNumber));" -ErrorAction Stop -EnableException
+			Invoke-sqmLogging -Message "Partition $PartitionNumber per TRUNCATE geleert." -FunctionName $functionName -Level "INFO"
+		}
+		else
+		{
+			# 3. Staging-Tabelle auf demselben Filegroup anlegen --------------------------------------
+			# Staging-Tabelle wird direkt auf dem Filegroup der Zielpartition angelegt (Pflicht fuer
+			# SWITCH PARTITION - Quelle und Ziel muessen auf demselben Filegroup liegen). Spaltenliste
+			# wird aus sys.columns nachgebildet, damit die Tabelle explizit per CREATE TABLE ... ON
+			# [Filegroup] entstehen kann (SELECT INTO ohne ON-Klausel legt immer auf PRIMARY an).
+			$stagingTable = "${Table}_sqmStage_$PartitionNumber"
+			Invoke-DbaQuery @connParams -Query "IF OBJECT_ID(N'[$Schema].[$stagingTable]') IS NOT NULL DROP TABLE [$Schema].[$stagingTable];" -ErrorAction Stop -EnableException
+
+			# Spalten + Indizes/PK/UNIQUE nachbilden - Pflicht fuer SWITCH PARTITION, das fuer JEDEN
+			# Index der Quelle einen strukturell identischen Index auf dem Ziel verlangt, alle auf
+			# demselben Filegroup wie die Zielpartition (siehe Get-sqmTableDefinitionSql fuer Details/
+			# Begruendung der IDENTITY-/Constraint-Sonderfaelle).
+			$defParams = @{
+				SqlInstance   = $SqlInstance
+				Database      = $Database
+				Schema        = $Schema
+				Table         = $Table
+				TargetTable   = $stagingTable
+				FilegroupName = $targetPartition.FilegroupName
+				# SWITCH verlangt dieselbe DATA_COMPRESSION auf Quell-Partition und Staging-Tabelle.
+				CompressionPartitionNumber = $PartitionNumber
+			}
+			if ($SqlCredential) { $defParams['SqlCredential'] = $SqlCredential }
+			$tableDef = Get-sqmTableDefinitionSql @defParams -EnableException
+
+			Invoke-DbaQuery @connParams -Query $tableDef.CreateTableSql -ErrorAction Stop -EnableException
+			foreach ($idxDdl in $tableDef.IndexSql)
 			{
-				$createArchSql = "IF SCHEMA_ID(N'$ArchiveSchemaName') IS NULL EXEC(N'CREATE SCHEMA [$ArchiveSchemaName]'); " +
-				"SELECT * INTO [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] FROM [$Schema].[$stagingTable] WHERE 1 = 0;"
-				Invoke-DbaQuery @connParams -Query $createArchSql -ErrorAction Stop -EnableException
-				Invoke-sqmLogging -Message "Archiv-Tabelle '$ArchiveDatabaseName.$ArchiveSchemaName.$Table' angelegt." -FunctionName $functionName -Level "INFO"
+				Invoke-DbaQuery @connParams -Query $idxDdl -ErrorAction Stop -EnableException
+			}
+			# Quelle ist Heap -> Staging-Tabelle bleibt ebenfalls Heap (bereits korrekt auf dem
+			# Zielfilegroup angelegt, kein weiterer Schritt noetig).
 
-				if ($DataCompression -ne 'None')
-				{
-					$compressionSql = "ALTER TABLE [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] REBUILD WITH (DATA_COMPRESSION = $($DataCompression.ToUpper()));"
-					Invoke-DbaQuery @connParams -Query $compressionSql -ErrorAction Stop -EnableException
-					Invoke-sqmLogging -Message "$DataCompression-Kompression auf '$ArchiveDatabaseName.$ArchiveSchemaName.$Table' angewendet." -FunctionName $functionName -Level "INFO"
-				}
+			# 4. SWITCH PARTITION (Metadaten-Operation) ------------------------------------------------
+			$switchDdl = "ALTER TABLE [$Schema].[$Table] SWITCH PARTITION $PartitionNumber TO [$Schema].[$stagingTable];"
+			try
+			{
+				Invoke-DbaQuery @connParams -Query $switchDdl -ErrorAction Stop -EnableException
+			}
+			catch
+			{
+				Invoke-DbaQuery @connParams -Query "DROP TABLE IF EXISTS [$Schema].[$stagingTable];" -ErrorAction SilentlyContinue
+				throw "SWITCH PARTITION fehlgeschlagen: $($_.Exception.Message)"
+			}
+			Invoke-sqmLogging -Message "Partition $PartitionNumber per SWITCH in '$stagingTable' verschoben." -FunctionName $functionName -Level "INFO"
 
-				if ($ConfirmArchiveTable)
+			# 5. Optional archivieren -------------------------------------------------------------------
+			$archivedRows = 0
+			if ($ArchiveDatabaseName)
+			{
+				$archTableExistsQuery = "SELECT 1 FROM [$ArchiveDatabaseName].sys.tables t JOIN [$ArchiveDatabaseName].sys.schemas s ON s.schema_id = t.schema_id WHERE s.name = N'$ArchiveSchemaName' AND t.name = N'$Table'"
+				$archExists = Invoke-DbaQuery @connParams -Query $archTableExistsQuery -ErrorAction Stop -EnableException
+				if (-not $archExists)
 				{
-					Invoke-sqmLogging -Message "Warte auf Admin-Bestaetigung vor dem Kopieren der Partitionsdaten in '$ArchiveDatabaseName.$ArchiveSchemaName.$Table'." -FunctionName $functionName -Level "INFO"
-					$goAhead = Read-Host "Archiv-Tabelle '$ArchiveDatabaseName.$ArchiveSchemaName.$Table' wurde angelegt. Jetzt Daten aus '$stagingTable' kopieren? (j/n)"
-					if ($goAhead -notmatch '^[jJyY]')
+					$createArchSql = "IF SCHEMA_ID(N'$ArchiveSchemaName') IS NULL EXEC(N'CREATE SCHEMA [$ArchiveSchemaName]'); " +
+					"SELECT * INTO [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] FROM [$Schema].[$stagingTable] WHERE 1 = 0;"
+					Invoke-DbaQuery @connParams -Query $createArchSql -ErrorAction Stop -EnableException
+					Invoke-sqmLogging -Message "Archiv-Tabelle '$ArchiveDatabaseName.$ArchiveSchemaName.$Table' angelegt." -FunctionName $functionName -Level "INFO"
+
+					if ($DataCompression -ne 'None')
 					{
-						throw "Abgebrochen nach Anlage der Archiv-Tabelle (Admin-Bestaetigung verweigert). Partition $PartitionNumber wurde bereits per SWITCH nach '[$Schema].[$stagingTable]' verschoben und bleibt dort (NICHT geleert/geloescht) - '$ArchiveDatabaseName.$ArchiveSchemaName.$Table' bleibt leer. Manuell pruefen; ein erneuter Aufruf ohne explizites -PartitionNumber waehlt ggf. eine ANDERE Partition (die aktuell aelteste MIT Daten), da diese Partition im Quellindex bereits leer ist."
+						$compressionSql = "ALTER TABLE [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] REBUILD WITH (DATA_COMPRESSION = $($DataCompression.ToUpper()));"
+						Invoke-DbaQuery @connParams -Query $compressionSql -ErrorAction Stop -EnableException
+						Invoke-sqmLogging -Message "$DataCompression-Kompression auf '$ArchiveDatabaseName.$ArchiveSchemaName.$Table' angewendet." -FunctionName $functionName -Level "INFO"
+					}
+
+					if ($ConfirmArchiveTable)
+					{
+						Invoke-sqmLogging -Message "Warte auf Admin-Bestaetigung vor dem Kopieren der Partitionsdaten in '$ArchiveDatabaseName.$ArchiveSchemaName.$Table'." -FunctionName $functionName -Level "INFO"
+						$goAhead = Read-Host "Archiv-Tabelle '$ArchiveDatabaseName.$ArchiveSchemaName.$Table' wurde angelegt. Jetzt Daten aus '$stagingTable' kopieren? (j/n)"
+						if ($goAhead -notmatch '^[jJyY]')
+						{
+							throw "Abgebrochen nach Anlage der Archiv-Tabelle (Admin-Bestaetigung verweigert). Partition $PartitionNumber wurde bereits per SWITCH nach '[$Schema].[$stagingTable]' verschoben und bleibt dort (NICHT geleert/geloescht) - '$ArchiveDatabaseName.$ArchiveSchemaName.$Table' bleibt leer. Manuell pruefen; ein erneuter Aufruf ohne explizites -PartitionNumber waehlt ggf. eine ANDERE Partition (die aktuell aelteste MIT Daten), da diese Partition im Quellindex bereits leer ist."
+						}
 					}
 				}
+
+				# Staging-Tabelle wird NICHT vor dem Zeilenzahl-Abgleich geleert (Schritt 6 uebernimmt das
+				# erst danach), damit bei einem Kopierfehler nichts verloren geht. Vorher/Nachher-Differenz
+				# statt absoluter Zeilenzahl, damit bereits vorhandene Archiv-Daten aus frueheren Laeufen
+				# nicht mitzaehlen.
+				$archCountBefore = [int64](Invoke-DbaQuery @connParams -Query "SELECT COUNT(*) AS Cnt FROM [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table]" -ErrorAction Stop -EnableException).Cnt
+
+				# Hat die Quelltabelle eine IDENTITY-Spalte, uebernimmt SELECT INTO diese Eigenschaft auch
+				# auf die Archiv-Tabelle - ein einfaches INSERT...SELECT * wird dann von SQL Server
+				# abgelehnt, sofern nicht explizit eine Spaltenliste verwendet und IDENTITY_INSERT gesetzt
+				# wird.
+				$hasIdentityCol = $tableDef.HasIdentity
+				$archColList = ($tableDef.ColumnNames | ForEach-Object { "[$_]" }) -join ', '
+				$archColListDeleted = ($tableDef.ColumnNames | ForEach-Object { "DELETED.[$_]" }) -join ', '
+
+				# Bei sehr grossen Partitionen wuerde eine einzelne INSERT...SELECT alle Zeilen in EINER
+				# Transaktion kopieren (Transaktionslog-Wachstum, lange Sperren, Timeout-Risiko). Ab
+				# ArchiveBatchSize Zeilen wird stattdessen in Batches per DELETE TOP(@BatchSize) ... OUTPUT
+				# INTO kopiert (jeder Batch = eigene Transaktion) - unkritisch, dass dabei die
+				# Staging-Tabelle bereits waehrenddessen geleert wird, sie wird ohnehin direkt danach
+				# TRUNCATE/DROP.
+				$copyBody = if ($rowsToMove -gt $ArchiveBatchSize)
+				{
+					"DECLARE @RowsAffected INT = 1; " +
+					"WHILE @RowsAffected > 0 " +
+					"BEGIN " +
+					"DELETE TOP ($ArchiveBatchSize) FROM [$Schema].[$stagingTable] " +
+					"OUTPUT $archColListDeleted INTO [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] ($archColList); " +
+					"SET @RowsAffected = @@ROWCOUNT; " +
+					"END"
+				}
+				else
+				{
+					"INSERT INTO [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] ($archColList) SELECT $archColList FROM [$Schema].[$stagingTable];"
+				}
+				$insertSql = if ($hasIdentityCol)
+				{
+					"SET IDENTITY_INSERT [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] ON; $copyBody " +
+					"SET IDENTITY_INSERT [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] OFF;"
+				}
+				else
+				{
+					$copyBody
+				}
+				Invoke-DbaQuery @connParams -Query $insertSql -ErrorAction Stop -EnableException
+				$archCountAfter = [int64](Invoke-DbaQuery @connParams -Query "SELECT COUNT(*) AS Cnt FROM [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table]" -ErrorAction Stop -EnableException).Cnt
+				$archivedRows = $archCountAfter - $archCountBefore
+
+				if ($archivedRows -ne $rowsToMove)
+				{
+					throw "Zeilenzahl-Abgleich nach Archiv-Kopie fehlgeschlagen: erwartet $rowsToMove, archiviert $archivedRows. Staging-Tabelle '$stagingTable' wurde NICHT geleert - manuell pruefen."
+				}
+				Invoke-sqmLogging -Message "$archivedRows Zeile(n) nach '$ArchiveDatabaseName.$ArchiveSchemaName.$Table' archiviert." -FunctionName $functionName -Level "INFO"
 			}
 
-			# Staging-Tabelle wird NICHT vor dem Zeilenzahl-Abgleich geleert (Schritt 6 uebernimmt das
-			# erst danach), damit bei einem Kopierfehler nichts verloren geht. Vorher/Nachher-Differenz
-			# statt absoluter Zeilenzahl, damit bereits vorhandene Archiv-Daten aus frueheren Laeufen
-			# nicht mitzaehlen.
-			$archCountBefore = [int64](Invoke-DbaQuery @connParams -Query "SELECT COUNT(*) AS Cnt FROM [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table]" -ErrorAction Stop -EnableException).Cnt
-
-			# Hat die Quelltabelle eine IDENTITY-Spalte, uebernimmt SELECT INTO diese Eigenschaft auch
-			# auf die Archiv-Tabelle - ein einfaches INSERT...SELECT * wird dann von SQL Server
-			# abgelehnt, sofern nicht explizit eine Spaltenliste verwendet und IDENTITY_INSERT gesetzt
-			# wird.
-			$hasIdentityCol = $tableDef.HasIdentity
-			$archColList = ($tableDef.ColumnNames | ForEach-Object { "[$_]" }) -join ', '
-			$archColListDeleted = ($tableDef.ColumnNames | ForEach-Object { "DELETED.[$_]" }) -join ', '
-
-			# Bei sehr grossen Partitionen wuerde eine einzelne INSERT...SELECT alle Zeilen in EINER
-			# Transaktion kopieren (Transaktionslog-Wachstum, lange Sperren, Timeout-Risiko). Ab
-			# ArchiveBatchSize Zeilen wird stattdessen in Batches per DELETE TOP(@BatchSize) ... OUTPUT
-			# INTO kopiert (jeder Batch = eigene Transaktion) - unkritisch, dass dabei die
-			# Staging-Tabelle bereits waehrenddessen geleert wird, sie wird ohnehin direkt danach
-			# TRUNCATE/DROP.
-			$copyBody = if ($rowsToMove -gt $ArchiveBatchSize)
-			{
-				"DECLARE @RowsAffected INT = 1; " +
-				"WHILE @RowsAffected > 0 " +
-				"BEGIN " +
-				"DELETE TOP ($ArchiveBatchSize) FROM [$Schema].[$stagingTable] " +
-				"OUTPUT $archColListDeleted INTO [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] ($archColList); " +
-				"SET @RowsAffected = @@ROWCOUNT; " +
-				"END"
-			}
-			else
-			{
-				"INSERT INTO [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] ($archColList) SELECT $archColList FROM [$Schema].[$stagingTable];"
-			}
-			$insertSql = if ($hasIdentityCol)
-			{
-				"SET IDENTITY_INSERT [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] ON; $copyBody " +
-				"SET IDENTITY_INSERT [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table] OFF;"
-			}
-			else
-			{
-				$copyBody
-			}
-			Invoke-DbaQuery @connParams -Query $insertSql -ErrorAction Stop -EnableException
-			$archCountAfter = [int64](Invoke-DbaQuery @connParams -Query "SELECT COUNT(*) AS Cnt FROM [$ArchiveDatabaseName].[$ArchiveSchemaName].[$Table]" -ErrorAction Stop -EnableException).Cnt
-			$archivedRows = $archCountAfter - $archCountBefore
-
-			if ($archivedRows -ne $rowsToMove)
-			{
-				throw "Zeilenzahl-Abgleich nach Archiv-Kopie fehlgeschlagen: erwartet $rowsToMove, archiviert $archivedRows. Staging-Tabelle '$stagingTable' wurde NICHT geleert - manuell pruefen."
-			}
-			Invoke-sqmLogging -Message "$archivedRows Zeile(n) nach '$ArchiveDatabaseName.$ArchiveSchemaName.$Table' archiviert." -FunctionName $functionName -Level "INFO"
+			# 6. Staging-Tabelle leeren + entfernen -----------------------------------------------------
+			Invoke-DbaQuery @connParams -Query "TRUNCATE TABLE [$Schema].[$stagingTable]; DROP TABLE [$Schema].[$stagingTable];" -ErrorAction Stop -EnableException
 		}
-
-		# 6. Staging-Tabelle leeren + entfernen -----------------------------------------------------
-		Invoke-DbaQuery @connParams -Query "TRUNCATE TABLE [$Schema].[$stagingTable]; DROP TABLE [$Schema].[$stagingTable];" -ErrorAction Stop -EnableException
 
 		# 7. Defensive Leerheits-Pruefung, dann MERGE RANGE -----------------------------------------
 		$rowsNowQuery = "SELECT SUM(p.rows) AS Cnt FROM sys.partitions p JOIN sys.tables t ON t.object_id = p.object_id JOIN sys.schemas s ON s.schema_id = t.schema_id WHERE s.name = N'$Schema' AND t.name = N'$Table' AND p.partition_number = $PartitionNumber AND p.index_id IN (0,1)"
 		$rowsNow = (Invoke-DbaQuery @connParams -Query $rowsNowQuery -ErrorAction Stop -EnableException).Cnt
 		if ([int64]$rowsNow -ne 0)
 		{
-			throw "Partition $PartitionNumber ist nach SWITCH nicht leer ($rowsNow Zeile(n)) - MERGE RANGE wird NICHT ausgefuehrt (wuerde Daten in die Nachbarpartition verschieben). Manuell pruefen."
+			throw "Partition $PartitionNumber ist nach dem Entfernen der Daten nicht leer ($rowsNow Zeile(n)) - MERGE RANGE wird NICHT ausgefuehrt (wuerde Daten in die Nachbarpartition verschieben). Manuell pruefen."
 		}
 
 		# MERGE RANGE braucht die OBERE Grenze der entfernten Partition (= die Boundary, die zwischen

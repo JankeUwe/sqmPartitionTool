@@ -45,6 +45,9 @@
 	Alternative zu -FilegroupName.
 .PARAMETER PartitionColumn
 	Partitionsspalte - Pflicht wenn -PartitionSchemeName angegeben ist.
+.PARAMETER CompressionPartitionNumber
+	Uebernimmt ROW/PAGE-Kompression dieser Quell-Partition je Heap/Index in die DDL (fuer die
+	Staging-Tabelle eines SWITCH PARTITION).
 .PARAMETER SqlCredential
 	Optionales PSCredential.
 .PARAMETER EnableException
@@ -94,6 +97,9 @@ function Get-sqmTableDefinitionSql
 		[string]$PartitionColumn,
 
 		[Parameter(Mandatory = $false)]
+		[int]$CompressionPartitionNumber,
+
+		[Parameter(Mandatory = $false)]
 		[System.Management.Automation.PSCredential]$SqlCredential,
 
 		[Parameter(Mandatory = $false)]
@@ -114,6 +120,17 @@ function Get-sqmTableDefinitionSql
 	if ($SqlCredential) { $connParams['SqlCredential'] = $SqlCredential }
 
 	$onClause = if ($PartitionSchemeName) { "[$PartitionSchemeName]([$PartitionColumn])" } else { "[$FilegroupName]" }
+
+	# Kompression je index_id (0 = Heap) der angegebenen Quell-Partition.
+	$compression = @{}
+	if ($CompressionPartitionNumber)
+	{
+		$compQuery = "SELECT index_id, data_compression_desc FROM sys.partitions WHERE object_id = OBJECT_ID(N'[$Schema].[$Table]') AND partition_number = $CompressionPartitionNumber AND data_compression IN (1,2)"
+		foreach ($row in (Invoke-DbaQuery @connParams -Query $compQuery -As PSObject -ErrorAction Stop -EnableException))
+		{
+			$compression[[int]$row.index_id] = [string]$row.data_compression_desc
+		}
+	}
 
 	function _FormatColumnType($col)
 	{
@@ -155,7 +172,8 @@ ORDER BY c.column_id
 			"[$($_.ColumnName)] $(_FormatColumnType $_)$identityClause $nullability"
 		}) -join ', '
 
-	$createTableSql = "CREATE TABLE [$TargetSchema].[$TargetTable] ($colDefSql) ON $onClause;"
+	$tableWith = if ($compression.ContainsKey(0)) { " WITH (DATA_COMPRESSION = $($compression[0]))" } else { '' }
+	$createTableSql = "CREATE TABLE [$TargetSchema].[$TargetTable] ($colDefSql) ON $onClause$tableWith;"
 
 	# 2. Indizes / PK / UNIQUE-Constraints ----------------------------------------------------------
 	# Ist ein Index als PRIMARY KEY/UNIQUE CONSTRAINT hinterlegt, akzeptiert SQL Server dafuer
@@ -200,16 +218,18 @@ ORDER BY ic.is_included_column, ic.key_ordinal, ic.index_column_id
 			$keyCols += "[$PartitionColumn]"
 		}
 
+		$indexWith = if ($compression.ContainsKey([int]$idx.index_id)) { " WITH (DATA_COMPRESSION = $($compression[[int]$idx.index_id]))" } else { '' }
+
 		if ($idx.ConstraintType -in @('PK', 'UQ'))
 		{
 			$constraintKw = if ($idx.ConstraintType -eq 'PK') { 'PRIMARY KEY' } else { 'UNIQUE' }
 			$constraintName = "${constraintKw}_${TargetTable}_$($idx.index_id)" -replace ' ', '_'
-			$indexSql.Add("ALTER TABLE [$TargetSchema].[$TargetTable] ADD CONSTRAINT [$constraintName] $constraintKw $clusterKw ($($keyCols -join ', ')) ON $onClause;")
+			$indexSql.Add("ALTER TABLE [$TargetSchema].[$TargetTable] ADD CONSTRAINT [$constraintName] $constraintKw $clusterKw ($($keyCols -join ', '))$indexWith ON $onClause;")
 		}
 		else
 		{
 			$uniqueKw = if ([bool]$idx.is_unique) { 'UNIQUE ' } else { '' }
-			$indexSql.Add("CREATE ${uniqueKw}${clusterKw} INDEX [IX_${TargetTable}_$($idx.index_id)] ON [$TargetSchema].[$TargetTable] ($($keyCols -join ', '))$includeClause ON $onClause;")
+			$indexSql.Add("CREATE ${uniqueKw}${clusterKw} INDEX [IX_${TargetTable}_$($idx.index_id)] ON [$TargetSchema].[$TargetTable] ($($keyCols -join ', '))$includeClause$indexWith ON $onClause;")
 		}
 	}
 
