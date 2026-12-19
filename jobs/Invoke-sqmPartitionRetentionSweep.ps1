@@ -120,8 +120,8 @@ foreach ($t in $tables)
             Write-Output "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') - '$($t.DatabaseName).$($t.SchemaName).$($t.TableName)' Partition $($result.PartitionNumber) entfernt ($($result.RowsRemoved) Zeile(n))."
         }
 
-        Invoke-DbaQuery -SqlInstance $SqlInstance -Database master `
-            -Query "UPDATE master.dbo.sqm_PartitionRegistry SET LastRetentionRunAt = SYSDATETIME() WHERE RegistryId = $($t.RegistryId);" `
+        Invoke-DbaQuery -SqlInstance $SqlInstance -Database $t.RegistryDatabase `
+            -Query "UPDATE dbo.sqm_PartitionRegistry SET LastRetentionRunAt = SYSDATETIME() WHERE RegistryId = $($t.RegistryId);" `
             -ErrorAction Stop
     }
     catch

@@ -142,7 +142,7 @@ Ziel: eine bestehende, nicht partitionierte Tabelle wird in derselben Datenbank 
    ```powershell
    Get-sqmPartitionStatus -SqlInstance "SQL01" -Database "Sales" -Schema "dbo" -Table "OrderHistory"
    ```
-5. Die Tabelle wird automatisch in `master.dbo.sqm_PartitionRegistry` registriert (ausser
+5. Die Tabelle wird automatisch in der Registry-Datenbank (Abschnitt 4a) registriert (ausser
    `-NoRegister`) — Voraussetzung fuer Szenario B.
 
 ---
@@ -203,92 +203,92 @@ dieselbe Liste steht in der `-Confirm`-Rueckfrage und im Ergebnisobjekt (`Partit
 
 ---
 
-## 4a. AlwaysOn / Verfuegbarkeitsgruppen
+## 4a. AlwaysOn / Verfuegbarkeitsgruppen und die Registry-Datenbank
 
-Die Wartungs-Jobs aus Ablaufplan B und die Funktionen des Moduls sind AlwaysOn-faehig. Vier Dinge
-muessen dafuer beachtet werden, weil AlwaysOn sie **nicht** repliziert bzw. nur auf dem Primary
-erlaubt:
+Die Wartungs-Registry liegt in einer **eigenen Datenbank** (Standardname `sqmAdmin`), nicht in
+`master` und nicht in der Anwendungsdatenbank. Ein Update des Anwendungsherstellers kann sie damit
+nicht entfernen, und als Mitglied der Verfuegbarkeitsgruppe wandert sie bei Failover, neuem
+Replikat und Restore mit.
 
-| Thema | Problem ohne Beruecksichtigung | Loesung im Modul |
-|---|---|---|
-| SQL-Agent-Jobs | Jobs liegen in `msdb`, nicht in der AG. Nach einem Failover gibt es auf dem neuen Primary keinen Job. | Die `New-...Job`-Funktionen erkennen AlwaysOn **automatisch** und legen den Job auf **jedem** Replikat an (`-LocalOnly` schaltet das ab). |
-| Registry `master.dbo.sqm_PartitionRegistry` | `master` ist nicht Teil der AG. Der neue Primary hat keine oder eine veraltete Registry, beide Jobs laufen ins Leere. | `Register-sqmPartitionTable`, `Remove-sqmPartitionRegistration` und die Job-Funktionen uebertragen die Registry **automatisch** auf alle Replikate (`-LocalOnly` schaltet das ab). `Sync-sqmPartitionRegistry` bleibt fuer manuelle Korrekturen. |
-| DDL (SPLIT/MERGE/SWITCH) | Auf einem Secondary ist die Datenbank nicht schreibbar, der Job wuerde mit Fehler enden. | `sqm_ExtendPartitionWindow` und der Retention-Sweep **ueberspringen** Datenbanken, die lokal nicht `ONLINE` und `READ_WRITE` sind. Der Job endet auf einem Secondary erfolgreich, nur der aktuelle Primary arbeitet. |
-| `ADD FILE` (neue Filegroups) | Die Datei wird per Log auf den Secondaries **am identischen Pfad** angelegt. Fehlt das Verzeichnis dort, wird die Datenbank auf dem Secondary suspendiert. | `New-sqmPartitionFilegroupPlan` (und damit Konvertierung und Kopie) prueft das Verzeichnis vorher auf allen Replikaten und bricht ab. |
+### Welche Datenbank
 
-**1. Jobs auf allen Replikaten einrichten** (gegen den Listener oder einen beliebigen Knoten). Es
-ist **ein** Aufruf, kein Durchgehen der Knoten; AlwaysOn wird automatisch erkannt:
+| Tabelle liegt in ... | Registry-Datenbank |
+|---|---|
+| einer Datenbank ohne AlwaysOn | `sqmAdmin` (lokal) |
+| einer AG | `sqmAdmin`, Mitglied dieser AG |
+| weiteren AGs derselben Instanz | je AG `sqmAdmin_<AGName>` |
+| einer Datenbank ohne AG, waehrend `sqmAdmin` in einer AG ist | `sqmAdmin_local` |
+
+Die Datenbank wird bei Bedarf automatisch angelegt. In einer AG wird sie dabei auf FULL gestellt,
+einmal vollstaendig gesichert und in die Gruppe aufgenommen. **Bitte in die regulaere Sicherung
+(inkl. Log-Sicherung) einbeziehen.** Voraussetzung ist automatisches Seeding; sonst bricht die
+Funktion ab und nennt die Datenbank, die manuell angelegt und aufgenommen werden muss.
+
+### Anderer Name
+
+Der Name gilt je Instanz und wird dort gespeichert (Extended Property
+`sqm_PartitionRegistryDatabase` in `master`):
 
 ```powershell
-New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01" -WhatIf   # ansehen: ein Eintrag je Replikat
+Register-sqmPartitionTable ... -RegistryDatabase "DBAdmin"
+New-sqmPartitionExtendJob    -SqlInstance "SQL01" -RegistryDatabase "DBAdmin"
+# vorhandene Eintraege unter neuen Namen verschieben
+Move-sqmPartitionRegistry    -SqlInstance "SQL01" -RegistryDatabase "DBAdmin"
+```
+
+Eine vorhandene Admin-Datenbank kann genutzt werden. Sie wird nie von sich aus in eine AG
+aufgenommen. Im GUI-Assistenten steht das Feld `Registry Database` vorbelegt in Schritt 6.
+
+### Umstieg von Versionen vor 1.21
+
+1. Das Modul auf **allen** Knoten aktualisieren. Aeltere Versionen suchen die Registry in `master`.
+2. Auf dem Primary ansehen und uebernehmen:
+
+```powershell
+Move-sqmPartitionRegistry -SqlInstance "SQL01" -WhatIf
+Move-sqmPartitionRegistry -SqlInstance "SQL01"
+```
+
+Dasselbe geschieht automatisch bei `Register-sqmPartitionTable` und den `New-...Job`-Funktionen.
+Bei mehreren AGs mit verschiedenen Primaries auf jedem Primary ausfuehren. Vorhandene Eintraege am
+Ziel werden nie ueberschrieben. Die alte Tabelle wird erst umbenannt
+(`sqm_PartitionRegistry_migrated_<Zeitstempel>`), wenn alles uebernommen ist, und nicht geloescht.
+Die vorhandenen Agent-Jobs danach einmal mit `-Update` neu einrichten.
+
+`Sync-sqmPartitionRegistry` ist veraltet und fuehrt nur noch `Move-sqmPartitionRegistry` aus.
+
+### Jobs
+
+Agent-Jobs liegen in `msdb` und werden nicht repliziert. Die `New-...Job`-Funktionen erkennen
+AlwaysOn automatisch und legen den Job auf **jedem** Replikat an (`-LocalOnly` schaltet das ab):
+
+```powershell
+New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01" -WhatIf
 New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01"
 New-sqmPartitionRetentionJob -SqlInstance "AGLISTENER01"
 ```
 
-- Die Replikate werden aus `sys.availability_replicas` aller Verfuegbarkeitsgruppen der Instanz
-  ermittelt. Auf jedem Replikat wird der Job mit dessen **eigenem** Instanznamen angelegt (der
-  Retention-Step ruft das Sweep-Skript mit `-SqlInstance <lokaler Knoten>` auf).
-- Zum Schluss wird die Registry vom angegebenen `-SqlInstance` (Listener = Primary) auf die
-  anderen Replikate abgeglichen.
-- Der Retention-Job kopiert das Sweep-Skript ueber `\\<Host>\C$` in den Modulordner der anderen
-  Hosts. Dort muessen `sqmPartitionTool`, `sqmSQLTool` und `dbatools` installiert sein
-  (Abschnitt 2), und das ausfuehrende Konto braucht Zugriff auf die Admin-Freigabe.
-- Ohne AlwaysOn entsteht der Job nur auf der angegebenen Instanz. `-AllReplicas` wird nur noch aus
-  Kompatibilitaetsgruenden akzeptiert (Warnung, falls keine AG vorhanden).
-- **`-LocalOnly`** legt den Job bewusst nur auf der angegebenen Instanz an (z.B. Einzelkonfiguration
-  eines Knotens). Mit dem Listener als `-SqlInstance` ist das der aktuelle Primary, nach einem
-  Failover fehlt der Job auf dem neuen.
+`master.dbo.sqm_ExtendPartitionWindow` verteilt nur noch auf alle beschreibbaren
+Registry-Datenbanken. Auf einem Secondary endet der Job erfolgreich, ohne etwas zu tun. Der
+Retention-Job kopiert das Sweep-Skript ueber `\\<Host>\C$` in den Modulordner der anderen Hosts;
+dort muessen `sqmPartitionTool`, `sqmSQLTool` und `dbatools` installiert sein.
 
-**2. Registry-Abgleich.** Er laeuft **automatisch**: `Register-sqmPartitionTable` uebertraegt den
-Eintrag per `Sync-sqmPartitionRegistry -NoDelete` (nur Upsert) auf alle Replikate,
-`Remove-sqmPartitionRegistration` fuehrt dieselbe Deaktivierung/Loeschung gezielt auf allen anderen
-Replikaten aus (sonst wuerde ein Replikat nach einem Failover die Retention weiter anwenden), und
-die Job-Funktionen gleichen am Ende ab. Schlaegt es auf einem Replikat fehl, kommt eine **Warnung**
-mit dem Replikatnamen. Mit `-LocalOnly` entfaellt die Uebertragung. Die Konvertierung
-(`Invoke-sqmTablePartitionConversion`) schreibt nur in die Registry der verbundenen Instanz; danach
-manuell abgleichen. Manuell geht es so:
+Ist eine registrierte Tabelle nicht mehr ueber ihr Partition Scheme partitioniert (z.B. nach einem
+Hersteller-Update), meldet der Extend-Job das als Fehler.
 
-```powershell
-Sync-sqmPartitionRegistry -SqlInstance "AGLISTENER01" -WhatIf
-Sync-sqmPartitionRegistry -SqlInstance "AGLISTENER01"
-# explizite Ziele:  -TargetInstance "SQL02","SQL03"
-# Zeilen nur auf dem Ziel behalten:  -NoDelete
-```
+### Neue Filegroups
 
-Die Quelle ist massgeblich: fehlende Zeilen kommen dazu, abweichende werden angeglichen, Zeilen,
-die nur auf dem Ziel stehen, werden entfernt (ausser `-NoDelete`). `LastExtendedAt` und
-`LastRetentionRunAt` bleiben auf jedem Replikat unberuehrt, sie gehoeren zu dessen eigenen
-Job-Laeufen. Auf einer Instanz ohne AlwaysOn passiert nichts.
+`-FilePath` (bzw. der Standard-Datenpfad) muss auf allen Replikaten existieren, gleicher Pfad,
+Schreibrecht fuer das Dienstkonto. Sonst bricht die Funktion vor dem `ADD FILE` ab.
 
-**3. Neue Filegroups.** `-FilePath` (bzw. der Standard-Datenpfad des Primary) muss auf allen
-Replikaten existieren, gleicher Pfad, Schreibrecht fuer das SQL-Server-Dienstkonto. Fehlt er auf
-einem Replikat, bricht die Funktion **vor** dem `ADD FILE` mit dem Namen des Replikats ab.
-`-SkipReplicaPathCheck` schaltet die Pruefung ab, wenn die Pfade bekanntermassen vorhanden sind.
+### Grenzen
 
-**4. Was auf einem Secondary passiert.** Der Extend-Job meldet z.B.
-`... 1 uebersprungen (nicht schreibbar/Secondary), 0 Fehler.`, der Retention-Job schreibt je
-Datenbank `'<DB>' uebersprungen (Status ONLINE, READ_ONLY ...)`. Beides ist Normalbetrieb, kein
-Fehler. Eine lokal gar nicht vorhandene Datenbank bleibt dagegen ein Fehler. Eine bewusst
-schreibgeschuetzte (`READ_ONLY`) Datenbank wird aus demselben Grund ebenfalls uebersprungen.
-
-**5. Manuelle Aufrufe.** `Invoke-sqmPartitionRetention`, `Invoke-sqmTablePartitionConversion`,
-`Copy-sqmPartitionedTable` usw. fuehren DDL aus: immer gegen den **Listener** oder den aktuellen
-Primary aufrufen. Gegen einen Secondary scheitern sie an der schreibgeschuetzten Datenbank.
-
-**Grenzen und Hinweise:**
-
-- Die **Archiv-Datenbank** (`-ArchiveDatabaseName`) muss auf derselben Instanz liegen. Sie sollte
-  selbst Mitglied der Verfuegbarkeitsgruppe sein oder auf jedem Knoten unter demselben Namen
-  existieren, sonst scheitert die Archivierung nach einem Failover.
-- Der Registry-Abgleich passiert **bei jeder Aenderung ueber die Modul-Funktionen**, nicht laufend.
-  Aenderungen direkt per SQL in `master` oder ueber die Konvertierung werden nicht erkannt;
-  danach `Sync-sqmPartitionRegistry` ausfuehren.
-- Stand der Verifikation: die Ueberspringen-Logik (READ_ONLY-Datenbank in der T-SQL-Prozedur und im
-  Sweep-Skript), der Registry-Abgleich (Insert, Update, Delete, `-NoDelete`, Apostrophe in
-  Namen) und das Verhalten auf einer Instanz ohne AlwaysOn sind im Labor getestet. Die
-  Replikat-Erkennung und die Pfadpruefung ueber echte Secondaries sind im Labor mangels
-  Verfuegbarkeitsgruppe nur fuer den Nicht-AG-Fall geprueft: den ersten Einsatz in einer echten
-  AG mit `-WhatIf` beginnen.
+- DDL-Funktionen (`Invoke-sqm...`, `Copy-sqmPartitionedTable`) gegen Listener oder Primary aufrufen.
+- Die Archiv-Datenbank sollte in der AG sein oder auf jedem Knoten unter demselben Namen existieren.
+- Im Labor getestet: Einzelinstanz (SQL Server 2025) und eine AG ohne Cluster (zwei SQL-2022-
+  Container) mit zwei AGs, lokaler Datenbank, spaeterem AG-Beitritt und erzwungenem Failover. Nicht
+  getestet: WSFC-Cluster mit Listener, Distributed AG, manuelles Seeding, die Pfadpruefung ueber
+  echte Windows-Secondaries. Den ersten Einsatz mit `-WhatIf` beginnen.
 
 ---
 
@@ -554,7 +554,7 @@ bleiben unveraendert, nur ihr Speicherort aendert sich.
      Dateien entfernt (`DBCC SHRINKFILE ... EMPTYFILE`, `REMOVE FILE`, `REMOVE FILEGROUP`). Nie
      PRIMARY, die Standard-Filegroup oder die Ziel-Filegroup. Scheitert das (im FULL-Recovery-
      Modell z.B. bis zur naechsten Protokollsicherung), gibt es nur eine Warnung.
-   - **Registry:** der Eintrag in `master.dbo.sqm_PartitionRegistry` wird geloescht, die
+   - **Registry:** der Eintrag in der Registry-Datenbank wird geloescht, die
      Wartungs-Jobs (Ablaufplan B) beruecksichtigen die Tabelle danach nicht mehr. Mit
      `-KeepRegistration` bleibt er stehen.
    - **`-Online`:** auf Enterprise/Developer laufen die Rowstore-Indexoperationen online. Hat die
@@ -725,10 +725,9 @@ Ladepfad.
 - **Remove-sqmTablePartitioning: Partition Scheme bleibt bestehen**: ein anderes Objekt verwendet
   es noch (die Warnung nennt es). Wird beim Entfernen der Partitionierung des letzten Objekts
   abgeraeumt.
-- **Nach einem Failover verarbeiten die Jobs keine Tabellen** (Registry leer oder veraltet):
-  `master` wird von AlwaysOn nicht repliziert. `Sync-sqmPartitionRegistry` vom frueheren Primary
-  oder Listener aus ausfuehren, kuenftig Jobs und Registrierungen ueber die Modul-Funktionen anlegen, die AlwaysOn automatisch
-  beruecksichtigen (Abschnitt 4a).
+- **Nach einem Failover verarbeiten die Jobs keine Tabellen:** Die Registry-Datenbank muss
+  Mitglied der AG und der Job auf dem neuen Primary vorhanden sein. Alte Eintraege in `master` mit
+  `Move-sqmPartitionRegistry` uebernehmen (Abschnitt 4a).
 - **Job laeuft auf dem Secondary "erfolgreich", tut aber nichts:** gewollt, Datenbanken, die lokal
   nicht ONLINE/READ_WRITE sind, werden uebersprungen. Die Zeile `uebersprungen (nicht
   schreibbar/Secondary)` in der Job-Ausgabe belegt das.

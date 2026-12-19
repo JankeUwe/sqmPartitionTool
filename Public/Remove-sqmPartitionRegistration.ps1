@@ -21,9 +21,7 @@
 .PARAMETER Purge
     Loescht den Registry-Eintrag vollstaendig statt nur IsActive=0 zu setzen.
 .PARAMETER LocalOnly
-    AlwaysOn: Aenderung NICHT auf die anderen Replikate uebertragen. Standard: Gehoert -SqlInstance einer
-    Verfuegbarkeitsgruppe an, wird dieselbe Deaktivierung/Loeschung auf allen Replikaten ausgefuehrt - sonst wuerde
-    ein Replikat nach einem Failover die Retention weiter anwenden.
+    Ohne Wirkung (seit 1.21 wird die Registry ueber die AG repliziert), bleibt fuer bestehende Skripte.
 .PARAMETER SqlCredential
     Optionales PSCredential.
 
@@ -64,50 +62,36 @@ function Remove-sqmPartitionRegistration
 	)
 
 	$functionName = $MyInvocation.MyCommand.Name
-	$connParams = @{ SqlInstance = $SqlInstance }
-	if ($SqlCredential) { $connParams['SqlCredential'] = $SqlCredential }
-
 	$action = if ($Purge) { "Registry-Eintrag fuer '$SchemaName.$TableName' endgueltig loeschen" }
 	else { "'$SchemaName.$TableName' deaktivieren (IsActive=0)" }
 
 	if (-not $PSCmdlet.ShouldProcess($DatabaseName, $action)) { return }
 
-	$sql = if ($Purge)
-	{
-		"DELETE FROM master.dbo.sqm_PartitionRegistry WHERE DatabaseName = N'$DatabaseName' AND SchemaName = N'$SchemaName' AND TableName = N'$TableName';"
-	}
-	else
-	{
-		"UPDATE master.dbo.sqm_PartitionRegistry SET IsActive = 0 WHERE DatabaseName = N'$DatabaseName' AND SchemaName = N'$SchemaName' AND TableName = N'$TableName';"
-	}
+	$filter = "DatabaseName = $(_sqmLit $DatabaseName) AND SchemaName = $(_sqmLit $SchemaName) AND TableName = $(_sqmLit $TableName)"
+	$sql = if ($Purge) { "DELETE FROM dbo.sqm_PartitionRegistry WHERE $filter;" }
+	else { "UPDATE dbo.sqm_PartitionRegistry SET IsActive = 0 WHERE $filter;" }
 
 	try
 	{
-		Invoke-DbaQuery @connParams -Database master -Query $sql -ErrorAction Stop
-
-		# AlwaysOn: dieselbe Aenderung gezielt auf allen anderen Replikaten ausfuehren (kein Voll-Abgleich -
-		# der koennte Eintraege anderer Verfuegbarkeitsgruppen ueberschreiben). Fehler sind laut (Warning).
-		if (-not $LocalOnly)
+		# Zustaendige Registry-Datenbank (auf dem Primary), dazu lokal beschreibbare Altbestaende
+		$target = Resolve-sqmRegistryTarget $SqlInstance $DatabaseName '' $SqlCredential
+		$places = @{}
+		$tc = _sqmSqlParams $target.Instance $SqlCredential
+		$tableName = "$(_sqmQn $target.Database).dbo.sqm_PartitionRegistry"
+		$hasTarget = Invoke-DbaQuery @tc -Database master -As PSObject -Query "SELECT CASE WHEN OBJECT_ID($(_sqmLit $tableName), 'U') IS NULL THEN 0 ELSE 1 END AS T;"
+		if ([int]$hasTarget.T -eq 1) { $places["$($target.Instance)|$($target.Database)"] = @($target.Instance, $target.Database) }
+		foreach ($db in @(Get-sqmRegistryDatabaseList $SqlInstance '' $SqlCredential | Where-Object { $_.Writable }))
 		{
-			$modAg = Get-Module -Name sqmPartitionTool
-			$rp = @{ SqlInstance = $SqlInstance }
-			if ($SqlCredential) { $rp['SqlCredential'] = $SqlCredential }
-			$others = @(& $modAg { param($p) Get-sqmAgReplica @p } $rp | Where-Object { -not $_.IsLocal } | Select-Object -ExpandProperty ReplicaServerName -Unique)
-			foreach ($replica in $others)
-			{
-				try
-				{
-					$tp = @{ SqlInstance = $replica }
-					if ($SqlCredential) { $tp['SqlCredential'] = $SqlCredential }
-					Invoke-DbaQuery @tp -Database master -Query $sql -ErrorAction Stop -EnableException
-					Invoke-sqmLogging -Message "$action - auf Replikat '$replica' uebertragen." -FunctionName $functionName -Level "INFO"
-				}
-				catch
-				{
-					Write-Warning "Uebertragung auf Replikat '$replica' fehlgeschlagen - dort ist die Registrierung noch aktiv! $($_.Exception.Message)"
-					Invoke-sqmLogging -Message "Uebertragung auf '$replica' fehlgeschlagen: $($_.Exception.Message)" -FunctionName $functionName -Level "ERROR"
-				}
-			}
+			$places["$SqlInstance|$($db.Name)"] = @($SqlInstance, $db.Name)
+		}
+		$c = _sqmSqlParams $SqlInstance $SqlCredential
+		$legacy = Invoke-DbaQuery @c -Database master -As PSObject -Query "SELECT CASE WHEN OBJECT_ID(N'master.dbo.sqm_PartitionRegistry', N'U') IS NULL THEN 0 ELSE 1 END AS T;"
+		if ([int]$legacy.T -eq 1) { $places["$SqlInstance|master"] = @($SqlInstance, 'master') }
+
+		foreach ($place in $places.Values)
+		{
+			$pc = _sqmSqlParams $place[0] $SqlCredential
+			Invoke-DbaQuery @pc -Database $place[1] -Query $sql
 		}
 		Invoke-sqmLogging -Message "$action - erfolgreich." -FunctionName $functionName -Level "INFO"
 	}

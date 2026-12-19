@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Der instanzweite SQL-Agent-Job (New-sqmPartitionRetentionJob) wendet -RetentionValue/
-    -RetentionUnit aus master.dbo.sqm_PartitionRegistry automatisch auf ALLE registrierten
+    -RetentionUnit aus der Registry automatisch auf ALLE registrierten
     Tabellen an, aber nur ueber seinen eigenen Zeitplan (Standard: woechentlich). Diese Funktion
     ist das manuelle Gegenstueck: EINE Tabelle, EIN sofortiger Aufruf, mit einem selbst gewaehlten
     Cutoff - fuer Tests, einmalige Aufraeumaktionen (z.B. "wir brauchen JETZT Platz"), oder um vor
@@ -69,7 +69,7 @@
 
 .NOTES
     Benoetigt: dbatools, Invoke-sqmLogging (sqmSQLTool), Invoke-sqmPartitionArchive,
-    Get-sqmPartitionStatus. Aktualisiert master.dbo.sqm_PartitionRegistry.LastRetentionRunAt fuer
+    Get-sqmPartitionStatus. Aktualisiert LastRetentionRunAt in der Registry fuer
     die Tabelle, falls dort ein Eintrag existiert (rein informativ, keine Voraussetzung).
 #>
 function Invoke-sqmPartitionRetention
@@ -221,10 +221,9 @@ function Invoke-sqmPartitionRetention
 		# existiert oder das Update selbst scheitert.
 		try
 		{
-			$regUpdate = "UPDATE master.dbo.sqm_PartitionRegistry SET LastRetentionRunAt = SYSDATETIME() " +
-			"WHERE DatabaseName = N'$Database' AND SchemaName = N'$Schema' AND TableName = N'$Table' " +
-			"AND EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'master.dbo.sqm_PartitionRegistry') AND type = 'U');"
-			Invoke-DbaQuery @connParams -Database master -Query $regUpdate -ErrorAction Stop
+			$target = Resolve-sqmRegistryTarget $SqlInstance $Database '' $SqlCredential
+			$tc = _sqmSqlParams $target.Instance $SqlCredential
+			Invoke-DbaQuery @tc -Database $target.Database -Query "UPDATE dbo.sqm_PartitionRegistry SET LastRetentionRunAt = SYSDATETIME() WHERE DatabaseName = $(_sqmLit $Database) AND SchemaName = $(_sqmLit $Schema) AND TableName = $(_sqmLit $Table);"
 		}
 		catch { }
 

@@ -72,7 +72,8 @@ Invoke-sqmTablePartitionConversion -SqlInstance "SQL01" -Database "Sales" `
 New-sqmPartitionExtendJob -SqlInstance "SQL01"
 New-sqmPartitionRetentionJob -SqlInstance "SQL01"
 
-# AlwaysOn: wird automatisch erkannt - Job auf allen Replikaten, Registry-Abgleich inklusive
+# AlwaysOn: wird automatisch erkannt - Job auf allen Replikaten
+# Registry: eigene Datenbank sqmAdmin (-RegistryDatabase), in einer AG Mitglied der Gruppe
 # (-LocalOnly = nur diese Instanz)
 New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01"
 New-sqmPartitionRetentionJob -SqlInstance "AGLISTENER01"

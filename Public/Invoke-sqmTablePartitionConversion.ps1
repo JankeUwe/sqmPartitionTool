@@ -66,7 +66,7 @@
       waere READ COMMITTED SNAPSHOT (falls auf der Datenbank aktiv) die Abhilfe - fuer normale
       Lese-/Reporting-Zugriffe ist das transiente Duplikat i.d.R. unkritisch.
 
-    Registriert die Tabelle danach in master.dbo.sqm_PartitionRegistry (Register-sqmPartitionTable),
+    Registriert die Tabelle danach in der Registry-Datenbank (Register-sqmPartitionTable),
     ausser -NoRegister ist gesetzt.
 
 .PARAMETER SqlInstance

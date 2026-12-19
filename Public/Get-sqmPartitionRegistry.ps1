@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Liest Eintraege aus master.dbo.sqm_PartitionRegistry.
+    Liest die Eintraege aus der Registry-Datenbank (Standard sqmAdmin, je AG eine).
 
 .DESCRIPTION
     Zeigt, welche Tabellen ueber sqmPartitionTool partitioniert und fuer die automatische
@@ -55,23 +55,30 @@ function Get-sqmPartitionRegistry
 		[System.Management.Automation.PSCredential]$SqlCredential
 	)
 
-	$connParams = @{ SqlInstance = $SqlInstance }
-	if ($SqlCredential) { $connParams['SqlCredential'] = $SqlCredential }
-
-	$existsCheck = Invoke-DbaQuery @connParams -Database master `
-		-Query "SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'master.dbo.sqm_PartitionRegistry') AND type = 'U'" `
-		-ErrorAction SilentlyContinue
-
-	if (-not $existsCheck) { return @() }
+	$c = _sqmSqlParams $SqlInstance $SqlCredential
 
 	$where = [System.Collections.Generic.List[string]]::new()
-	if ($DatabaseName) { $where.Add("DatabaseName = N'$DatabaseName'") }
-	if ($SchemaName)   { $where.Add("SchemaName = N'$SchemaName'") }
-	if ($TableName)    { $where.Add("TableName = N'$TableName'") }
+	if ($DatabaseName) { $where.Add("DatabaseName = $(_sqmLit $DatabaseName)") }
+	if ($SchemaName)   { $where.Add("SchemaName = $(_sqmLit $SchemaName)") }
+	if ($TableName)    { $where.Add("TableName = $(_sqmLit $TableName)") }
 	if ($ActiveOnly)   { $where.Add("IsActive = 1") }
-
 	$whereSql = if ($where.Count -gt 0) { "WHERE " + ($where -join ' AND ') } else { '' }
-	$query = "SELECT * FROM master.dbo.sqm_PartitionRegistry $whereSql ORDER BY DatabaseName, SchemaName, TableName"
 
-	return Invoke-DbaQuery @connParams -Database master -Query $query -ErrorAction Stop
+	$sources = @(Get-sqmRegistryDatabaseList $SqlInstance '' $SqlCredential | ForEach-Object { $_.Name })
+	# Noch nicht uebernommene Alt-Eintraege mit anzeigen
+	$legacy = Invoke-DbaQuery @c -Database master -As PSObject -Query "SELECT CASE WHEN OBJECT_ID(N'master.dbo.sqm_PartitionRegistry', N'U') IS NULL THEN 0 ELSE 1 END AS T;"
+	if ([int]$legacy.T -eq 1) { $sources += 'master' }
+
+	$seen = @{}
+	foreach ($source in $sources)
+	{
+		$query = "SELECT $(_sqmLit $source) AS RegistryDatabase, * FROM dbo.sqm_PartitionRegistry $whereSql ORDER BY DatabaseName, SchemaName, TableName"
+		foreach ($row in @(Invoke-DbaQuery @c -Database $source -As PSObject -Query $query))
+		{
+			$key = "$($row.DatabaseName)|$($row.SchemaName)|$($row.TableName)"
+			if ($seen.ContainsKey($key)) { continue }
+			$seen[$key] = $true
+			$row
+		}
+	}
 }

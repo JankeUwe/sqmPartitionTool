@@ -140,7 +140,7 @@ Goal: an existing, unpartitioned table is partitioned in the same database.
    ```powershell
    Get-sqmPartitionStatus -SqlInstance "SQL01" -Database "Sales" -Schema "dbo" -Table "OrderHistory"
    ```
-5. The table is registered automatically in `master.dbo.sqm_PartitionRegistry` (unless
+5. The table is registered automatically in the registry database (section 4a) (unless
    `-NoRegister`), a prerequisite for scenario B.
 
 ---
@@ -199,91 +199,91 @@ the same list is shown in the `-Confirm` prompt and in the result object (`Parti
 
 ---
 
-## 4a. AlwaysOn / availability groups
+## 4a. AlwaysOn / availability groups and the registry database
 
-The maintenance jobs from runbook B and the functions of the module are AlwaysOn capable. Four
-things need attention, because AlwaysOn does **not** replicate them or allows them only on the
-primary:
+The maintenance registry lives in a **database of its own** (default name `sqmAdmin`), not in
+`master` and not in the application database. A vendor update of the application cannot remove it,
+and as a member of the availability group it moves along on failover, a new replica and a restore.
 
-| Topic | Problem if ignored | Solution in the module |
-|---|---|---|
-| SQL Agent jobs | Jobs live in `msdb`, not in the AG. After a failover the new primary has no job. | The `New-...Job` functions detect AlwaysOn **automatically** and create the job on **every** replica (`-LocalOnly` turns this off). |
-| Registry `master.dbo.sqm_PartitionRegistry` | `master` is not part of the AG. The new primary has no registry or an outdated one, and both jobs run into the void. | `Register-sqmPartitionTable`, `Remove-sqmPartitionRegistration` and the job functions copy the registry to all replicas **automatically** (`-LocalOnly` turns this off). `Sync-sqmPartitionRegistry` remains for manual corrections. |
-| DDL (SPLIT/MERGE/SWITCH) | On a secondary the database is not writable, the job would end with an error. | `sqm_ExtendPartitionWindow` and the retention sweep **skip** databases that are not locally `ONLINE` and `READ_WRITE`. The job succeeds on a secondary, only the current primary works. |
-| `ADD FILE` (new filegroups) | The file is created on the secondaries via the log **at the identical path**. If the directory is missing there, the database is suspended on that secondary. | `New-sqmPartitionFilegroupPlan` (and with it conversion and copy) checks the directory on all replicas beforehand and aborts. |
+### Which database
 
-**1. Set up the jobs on all replicas** (against the listener or any node). It is **one** call, not a
-walk through the nodes; AlwaysOn is detected automatically:
+| The table is in ... | Registry database |
+|---|---|
+| a database without AlwaysOn | `sqmAdmin` (local) |
+| an AG | `sqmAdmin`, member of that AG |
+| further AGs of the same instance | `sqmAdmin_<AGName>` per AG |
+| a non-AG database while `sqmAdmin` is in an AG | `sqmAdmin_local` |
+
+The database is created automatically when needed. In an AG it is set to FULL, backed up once and
+added to the group. **Include it in the regular backups (log backups too).** Automatic seeding is
+required; otherwise the function stops and names the database you have to create and add manually.
+
+### A different name
+
+The name applies per instance and is stored there (extended property
+`sqm_PartitionRegistryDatabase` in `master`):
 
 ```powershell
-New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01" -WhatIf   # preview: one entry per replica
+Register-sqmPartitionTable ... -RegistryDatabase "DBAdmin"
+New-sqmPartitionExtendJob    -SqlInstance "SQL01" -RegistryDatabase "DBAdmin"
+# move existing entries to the new name
+Move-sqmPartitionRegistry    -SqlInstance "SQL01" -RegistryDatabase "DBAdmin"
+```
+
+An existing admin database can be used. The module never adds it to an AG on its own. The GUI
+wizard shows the prefilled field `Registry Database` in step 6.
+
+### Upgrading from versions before 1.21
+
+1. Update the module on **all** nodes. Older versions look for the registry in `master`.
+2. Preview and migrate on the primary:
+
+```powershell
+Move-sqmPartitionRegistry -SqlInstance "SQL01" -WhatIf
+Move-sqmPartitionRegistry -SqlInstance "SQL01"
+```
+
+`Register-sqmPartitionTable` and the `New-...Job` functions do the same automatically. With several
+AGs on different primaries, run it on each primary. Existing entries at the target are never
+overwritten. The old table is renamed (`sqm_PartitionRegistry_migrated_<timestamp>`) only when
+everything has been taken over, and it is not deleted. Afterwards set up the existing Agent jobs
+again with `-Update`.
+
+`Sync-sqmPartitionRegistry` is deprecated and only runs `Move-sqmPartitionRegistry`.
+
+### Jobs
+
+Agent jobs live in `msdb` and are not replicated. The `New-...Job` functions detect AlwaysOn
+automatically and create the job on **every** replica (`-LocalOnly` turns this off):
+
+```powershell
+New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01" -WhatIf
 New-sqmPartitionExtendJob    -SqlInstance "AGLISTENER01"
 New-sqmPartitionRetentionJob -SqlInstance "AGLISTENER01"
 ```
 
-- The replicas are determined from `sys.availability_replicas` of all availability groups of the
-  instance. On each replica the job is created with its **own** instance name (the retention step
-  calls the sweep script with `-SqlInstance <local node>`).
-- Finally the registry is copied from the given `-SqlInstance` (listener = primary) to the other
-  replicas.
-- The retention job copies the sweep script via `\\<Host>\C$` into the module folder of the other
-  hosts. `sqmPartitionTool`, `sqmSQLTool` and `dbatools` must be installed there (section 2), and
-  the executing account needs access to the admin share.
-- Without AlwaysOn the job is created only on the given instance. `-AllReplicas` is only accepted
-  for compatibility (warning if there is no AG).
-- **`-LocalOnly`** deliberately creates the job only on the given instance (e.g. configuring a
-  single node). With the listener as `-SqlInstance` that is the current primary, after a failover
-  the job is missing on the new one.
+`master.dbo.sqm_ExtendPartitionWindow` now only dispatches to all writable registry databases. On a
+secondary the job succeeds without doing anything. The retention job copies the sweep script via
+`\\<Host>\C$` into the module folder of the other hosts; `sqmPartitionTool`, `sqmSQLTool` and
+`dbatools` must be installed there.
 
-**2. Registry sync.** It runs **automatically**: `Register-sqmPartitionTable` copies the entry to
-all replicas with `Sync-sqmPartitionRegistry -NoDelete` (upsert only), `Remove-sqmPartitionRegistration`
-runs the same deactivate/delete targeted on all other replicas (otherwise a replica would keep
-applying retention after a failover), and the job functions sync at the end. If a replica fails, a
-**warning** names it. `-LocalOnly` turns the transfer off. The conversion
-(`Invoke-sqmTablePartitionConversion`) writes only to the registry of the connected instance; sync
-manually afterwards. Manually:
+If a registered table is no longer partitioned on its partition scheme (for example after a vendor
+update), the extend job reports an error.
 
-```powershell
-Sync-sqmPartitionRegistry -SqlInstance "AGLISTENER01" -WhatIf
-Sync-sqmPartitionRegistry -SqlInstance "AGLISTENER01"
-# explicit targets:  -TargetInstance "SQL02","SQL03"
-# keep rows that exist only on the target:  -NoDelete
-```
+### New filegroups
 
-The source is authoritative: missing rows are added, differing rows are aligned, rows that exist
-only on the target are removed (unless `-NoDelete`). `LastExtendedAt` and `LastRetentionRunAt` stay
-untouched on each replica, they belong to that replica's own job runs. On an instance without
-AlwaysOn nothing happens.
+`-FilePath` (or the default data path) must exist on all replicas: same path, write permission for
+the service account. Otherwise the function stops before the `ADD FILE`.
 
-**3. New filegroups.** `-FilePath` (or the default data path of the primary) must exist on all
-replicas: same path, write permission for the SQL Server service account. If it is missing on a
-replica, the function aborts **before** the `ADD FILE`, naming the replica.
-`-SkipReplicaPathCheck` turns the check off when the paths are known to exist.
+### Limits
 
-**4. What happens on a secondary.** The extend job reports e.g.
-`... 1 uebersprungen (nicht schreibbar/Secondary), 0 Fehler.` (German output text: skipped, not
-writable/secondary), the retention job writes `'<DB>' uebersprungen (Status ONLINE, READ_ONLY ...)`
-per database. Both are normal operation, not errors. A database that does not exist locally at all
-remains an error. A deliberately write-protected (`READ_ONLY`) database is skipped for the same
-reason.
-
-**5. Manual calls.** `Invoke-sqmPartitionRetention`, `Invoke-sqmTablePartitionConversion`,
-`Copy-sqmPartitionedTable` etc. perform DDL: always call them against the **listener** or the
-current primary. Against a secondary they fail on the write-protected database.
-
-**Limits and notes:**
-
-- The **archive database** (`-ArchiveDatabaseName`) must be on the same instance. It should itself
-  be a member of the availability group, or exist under the same name on every node, otherwise
-  archiving fails after a failover.
-- The registry sync happens **on every change made through the module functions**, it is not
-  continuous. Changes made directly in SQL in `master` or by the conversion are not detected; run
-  `Sync-sqmPartitionRegistry` afterwards.
-- Verification status: the skip logic (READ_ONLY database in the T-SQL procedure and in the sweep
-  script), the registry sync (insert, update, delete, `-NoDelete`, apostrophes in names) and the
-  behavior on an instance without AlwaysOn were tested in the lab. Replica detection and the path
-  check across real secondaries were verified in the lab only for the non-AG case because there is
-  no availability group: start the first use in a real AG with `-WhatIf`.
+- Call the DDL functions (`Invoke-sqm...`, `Copy-sqmPartitionedTable`) against the listener or the
+  primary.
+- The archive database should be in the AG, or exist under the same name on every node.
+- Tested in the lab: a single instance (SQL Server 2025) and a clusterless AG (two SQL 2022
+  containers) with two AGs, a local database, a later AG join and a forced failover. Not tested: a
+  WSFC cluster with a listener, distributed AGs, manual seeding, the path check across real Windows
+  secondaries. Start the first use with `-WhatIf`.
 
 ---
 
@@ -543,7 +543,7 @@ because the partitioning did not pay off, the table has become much smaller, or 
      removed together with their files (`DBCC SHRINKFILE ... EMPTYFILE`, `REMOVE FILE`,
      `REMOVE FILEGROUP`). Never PRIMARY, the default filegroup or the target filegroup. If that
      fails (in FULL recovery e.g. until the next log backup), there is only a warning.
-   - **Registry:** the entry in `master.dbo.sqm_PartitionRegistry` is deleted, the maintenance jobs
+   - **Registry:** the entry in the registry database is deleted, the maintenance jobs
      (runbook B) no longer consider the table afterwards. With `-KeepRegistration` it stays.
    - **`-Online`:** on Enterprise/Developer the rowstore index operations run online. If the table
      has a columnstore index, this is not possible (warning, offline).
@@ -697,10 +697,9 @@ version and load path.
   rows/partitions during the respective batches, the atomic cutover the whole source table for the
   duration of the final reconciliation. For production systems plan a maintenance window or times
   of low load.
-- **After a failover the jobs process no tables** (registry empty or outdated): `master` is not
-  replicated by AlwaysOn. Run `Sync-sqmPartitionRegistry` from the former primary or the listener,
-  and in future create jobs and registrations through the module functions, which handle AlwaysOn
-  automatically (section 4a).
+- **After a failover the jobs process no tables:** the registry database must be a member of the AG
+  and the job must exist on the new primary. Migrate old entries in `master` with
+  `Move-sqmPartitionRegistry` (section 4a).
 - **Job on the secondary "succeeds" but does nothing:** intended, databases that are not locally
   ONLINE/READ_WRITE are skipped. The line `uebersprungen (nicht schreibbar/Secondary)` in the job
   output proves it.

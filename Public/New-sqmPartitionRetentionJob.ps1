@@ -27,13 +27,15 @@
     Wochentag. Standard: 'Sunday'.
 .PARAMETER JobCategory
     Job-Kategorie. Standard: 'Database Maintenance'.
+.PARAMETER RegistryDatabase
+    Basisname der Registry-Datenbank (Standard sqmAdmin bzw. der auf der Instanz gespeicherte).
 .PARAMETER AllReplicas
     Nur noch aus Kompatibilitaetsgruenden vorhanden: AlwaysOn wird automatisch erkannt (siehe -LocalOnly).
     Mit -AllReplicas wird zusaetzlich gewarnt, wenn -SqlInstance keiner Verfuegbarkeitsgruppe angehoert.
 .PARAMETER LocalOnly
     Legt den Job NUR auf -SqlInstance an. Ohne diesen Schalter gilt: Gehoert -SqlInstance einer
     AlwaysOn-Verfuegbarkeitsgruppe an (auch ueber den Listener), wird der Job automatisch auf JEDEM
-    Replikat angelegt und danach die Registry per Sync-sqmPartitionRegistry (-NoDelete) auf alle
+    Replikat angelegt (die Registry-Datenbank wird ueber die AG repliziert, auf alle
     Replikate abgeglichen. Das Skript/die Prozedur ueberspringt Datenbanken, die lokal nicht
     ONLINE/READ_WRITE sind - effektiv arbeitet nur der aktuelle Primary. Ohne AlwaysOn hat der
     Schalter keine Wirkung.
@@ -81,6 +83,9 @@ function New-sqmPartitionRetentionJob
 		[switch]$AllReplicas,
 
 		[Parameter(Mandatory = $false)]
+		[string]$RegistryDatabase,
+
+		[Parameter(Mandatory = $false)]
 		[switch]$LocalOnly,
 
 		[Parameter(Mandatory = $false)]
@@ -119,11 +124,9 @@ function New-sqmPartitionRetentionJob
 				$jp['ScheduleDay'] = $ScheduleDay
 				if ($SqlCredential) { $jp['SqlCredential'] = $SqlCredential }
 				if ($EnableException) { $jp['EnableException'] = $true }
+				if ($RegistryDatabase) { $jp['RegistryDatabase'] = $RegistryDatabase }
 				New-sqmPartitionRetentionJob @jp
 			}
-			$sp = @{ SqlInstance = $SqlInstance }
-			if ($SqlCredential) { $sp['SqlCredential'] = $SqlCredential }
-			Sync-sqmPartitionRegistry @sp | Out-Null
 			return $replicaResults
 		}
 	}
@@ -143,6 +146,22 @@ function New-sqmPartitionRetentionJob
 		if (-not (Test-Path $jobsDir)) { New-Item -ItemType Directory -Path $jobsDir -Force | Out-Null }
 		$sourceScript = Join-Path (Split-Path $PSScriptRoot -Parent) 'jobs\Invoke-sqmPartitionRetentionSweep.ps1'
 		if (Test-Path $sourceScript) { Copy-Item -Path $sourceScript -Destination $copyTarget -Force }
+
+		# Alte Modulversionen suchen die Registry noch in master und wuerden still nichts tun
+		$manifest = Join-Path (Split-Path (Split-Path $copyTarget -Parent) -Parent) 'sqmPartitionTool.psd1'
+		if (Test-Path $manifest)
+		{
+			$installed = [version](Import-PowerShellDataFile -Path $manifest).ModuleVersion
+			if ($installed -lt [version]'1.21.0.0') { Write-Warning "Auf '$hostName' ist sqmPartitionTool $installed installiert - bitte auf 1.21.0.0 oder neuer aktualisieren, sonst findet der Retention-Job die Registry nicht." }
+		}
+
+		$installParams = @{ SqlInstance = $SqlInstance; EnableException = $true }
+		if ($SqlCredential) { $installParams['SqlCredential'] = $SqlCredential }
+		if ($RegistryDatabase) { $installParams['RegistryDatabase'] = $RegistryDatabase }
+		if ($PSCmdlet.ShouldProcess($SqlInstance, 'Verteiler-Prozedur deployen und Registry-Eintraege uebernehmen'))
+		{
+			Install-sqmPartitionMaintenanceProcs @installParams | Out-Null
+		}
 
 		$psExePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 		$command = "$psExePath -NoProfile -ExecutionPolicy Bypass -File `"$deployedScript`" -SqlInstance `"$SqlInstance`""

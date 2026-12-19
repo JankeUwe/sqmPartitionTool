@@ -1,5 +1,29 @@
 ﻿# sqmPartitionTool — Changelog
 
+## [1.21.0.0] — 2026-12-19
+
+### Registry moves from master into its own database
+
+`master` is not replicated by AlwaysOn, and a table inside the application database could be removed
+by a vendor update. The registry now lives in its own database (default `sqmAdmin`, changeable with
+`-RegistryDatabase`, stored per instance). For a table in an availability group the database is added
+to that group, with one database per group (`sqmAdmin_<AG>`); non-AG databases on such an instance
+use `sqmAdmin_local`.
+
+- **Upgrade:** update the module on all nodes, then run `Move-sqmPartitionRegistry` (also done by
+  `Register-sqmPartitionTable` and the job functions) and recreate the jobs with `-Update`. The old
+  table in `master` is renamed, not deleted, once everything has been taken over.
+- New `Move-sqmPartitionRegistry`. `Sync-sqmPartitionRegistry` is deprecated and calls it.
+- `master.dbo.sqm_ExtendPartitionWindow` is now a dispatcher over all writable registry databases.
+- The extend procedure reports registered tables that are no longer partitioned on their scheme.
+- GUI step 6 has a prefilled `Registry Database` field.
+- `-LocalOnly` on `Register-` / `Remove-sqmPartitionRegistration` has no effect any more.
+- Automatic seeding is required to add the registry database to an AG; otherwise it has to be
+  created and added manually.
+- Tested: SQL Server 2025 container (PowerShell 7 and 5.1) and a clusterless AG with two SQL 2022
+  containers (two AGs, local database, later AG join, forced failover). Not tested: WSFC and
+  listener, distributed AG, manual seeding, the retention sweep job under SQL Agent.
+
 ## [1.20.1.0] — 2026-12-19
 
 ### Retention without archive uses TRUNCATE; SWITCH with compressed partitions fixed

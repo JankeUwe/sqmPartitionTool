@@ -1,4 +1,4 @@
-<#
+﻿<#
 	===========================================================================
 	 Module Name: sqmPartitionTool
 	-------------------------------------------------------------------------
@@ -18,6 +18,8 @@ $script:sqmPartitionModuleConfig = @{
 	JobCategory                = 'Database Maintenance'
 	# Standard-Anzahl vorausschauend leer angelegter Perioden bei der Konvertierung
 	DefaultFutureBufferPeriods = 3
+	# Basisname der Registry-Datenbank (je Instanz aenderbar, siehe -RegistryDatabase)
+	RegistryDatabase           = 'sqmAdmin'
 	# Default-Schedules fuer die beiden Wartungs-Jobs
 	ExtendJobScheduleTime      = '02:00'
 	RetentionJobScheduleTime   = '03:00'

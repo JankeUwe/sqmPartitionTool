@@ -19,13 +19,15 @@
     Taegliche Startzeit im Format 'HH:mm'. Standard: '02:00'.
 .PARAMETER JobCategory
     Job-Kategorie. Standard: 'Database Maintenance'.
+.PARAMETER RegistryDatabase
+    Basisname der Registry-Datenbank (Standard sqmAdmin bzw. der auf der Instanz gespeicherte).
 .PARAMETER AllReplicas
     Nur noch aus Kompatibilitaetsgruenden vorhanden: AlwaysOn wird automatisch erkannt (siehe -LocalOnly).
     Mit -AllReplicas wird zusaetzlich gewarnt, wenn -SqlInstance keiner Verfuegbarkeitsgruppe angehoert.
 .PARAMETER LocalOnly
     Legt den Job NUR auf -SqlInstance an. Ohne diesen Schalter gilt: Gehoert -SqlInstance einer
     AlwaysOn-Verfuegbarkeitsgruppe an (auch ueber den Listener), wird der Job automatisch auf JEDEM
-    Replikat angelegt und danach die Registry per Sync-sqmPartitionRegistry (-NoDelete) auf alle
+    Replikat angelegt (die Registry-Datenbank wird ueber die AG repliziert, auf alle
     Replikate abgeglichen. Das Skript/die Prozedur ueberspringt Datenbanken, die lokal nicht
     ONLINE/READ_WRITE sind - effektiv arbeitet nur der aktuelle Primary. Ohne AlwaysOn hat der
     Schalter keine Wirkung.
@@ -71,6 +73,9 @@ function New-sqmPartitionExtendJob
 		[switch]$AllReplicas,
 
 		[Parameter(Mandatory = $false)]
+		[string]$RegistryDatabase,
+
+		[Parameter(Mandatory = $false)]
 		[switch]$LocalOnly,
 
 		[Parameter(Mandatory = $false)]
@@ -108,11 +113,9 @@ function New-sqmPartitionExtendJob
 				$jp = @{ LocalOnly = $true; SqlInstance = $replica; JobName = $JobName; ScheduleTime = $ScheduleTime; JobCategory = $JobCategory; Update = $Update }
 				if ($SqlCredential) { $jp['SqlCredential'] = $SqlCredential }
 				if ($EnableException) { $jp['EnableException'] = $true }
+				if ($RegistryDatabase) { $jp['RegistryDatabase'] = $RegistryDatabase }
 				New-sqmPartitionExtendJob @jp
 			}
-			$sp = @{ SqlInstance = $SqlInstance }
-			if ($SqlCredential) { $sp['SqlCredential'] = $SqlCredential }
-			Sync-sqmPartitionRegistry @sp | Out-Null
 			return $replicaResults
 		}
 	}
@@ -121,8 +124,11 @@ function New-sqmPartitionExtendJob
 	{
 		$installParams = @{ SqlInstance = $SqlInstance; EnableException = $true }
 		if ($SqlCredential) { $installParams['SqlCredential'] = $SqlCredential }
-		$mod = Get-Module -Name sqmPartitionTool
-		& $mod { param($p) Install-sqmPartitionMaintenanceProcs @p } $installParams | Out-Null
+		if ($RegistryDatabase) { $installParams['RegistryDatabase'] = $RegistryDatabase }
+		if ($PSCmdlet.ShouldProcess($SqlInstance, 'Verteiler-Prozedur deployen und Registry-Eintraege uebernehmen'))
+		{
+			Install-sqmPartitionMaintenanceProcs @installParams | Out-Null
+		}
 
 		$command = "EXEC master.dbo.sqm_ExtendPartitionWindow;"
 		$existingCat = Get-DbaAgentJobCategory @connParams -Category $JobCategory -ErrorAction SilentlyContinue

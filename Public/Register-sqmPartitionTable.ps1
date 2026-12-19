@@ -3,7 +3,7 @@
     Traegt eine partitionierte Tabelle in die zentrale Registry ein (oder aktualisiert sie).
 
 .DESCRIPTION
-    Schreibt/aktualisiert eine Zeile in master.dbo.sqm_PartitionRegistry. Wird normalerweise von
+    Schreibt/aktualisiert eine Zeile in der Registry-Datenbank (Standard sqmAdmin). Wird normalerweise von
     Invoke-sqmTablePartitionConversion automatisch aufgerufen; kann auch eigenstaendig genutzt
     werden, um eine bereits anderweitig partitionierte Tabelle nachtraeglich unter die Verwaltung
     von sqm_ExtendPartitionWindow/sqm_RetirePartitionWindow zu stellen, oder um Retention-/
@@ -55,9 +55,10 @@
 .PARAMETER IsActive
     Ob die Tabelle von den Wartungs-Jobs beruecksichtigt wird. Standard: $true.
 .PARAMETER LocalOnly
-    AlwaysOn: Registry-Eintrag NICHT auf die anderen Replikate uebertragen. Standard: Gehoert -SqlInstance einer
-    Verfuegbarkeitsgruppe an, wird die Registry nach dem Eintragen automatisch auf alle Replikate abgeglichen
-    (Sync-sqmPartitionRegistry -NoDelete).
+    Ohne Wirkung (seit 1.21 wird die Registry ueber die AG repliziert), bleibt fuer bestehende Skripte.
+.PARAMETER RegistryDatabase
+    Basisname der Registry-Datenbank. Standard: sqmAdmin bzw. der auf der Instanz gespeicherte Name.
+    Sie wird bei Bedarf angelegt und - wenn die Tabelle in einer AG liegt - in diese aufgenommen.
 .PARAMETER SqlCredential
     Optionales PSCredential.
 
@@ -143,6 +144,9 @@ function Register-sqmPartitionTable
 		[switch]$LocalOnly,
 
 		[Parameter(Mandatory = $false)]
+		[string]$RegistryDatabase,
+
+		[Parameter(Mandatory = $false)]
 		[System.Management.Automation.PSCredential]$SqlCredential
 	)
 
@@ -160,14 +164,16 @@ function Register-sqmPartitionTable
 	}
 	if (-not $ArchiveSchemaName) { $ArchiveSchemaName = $Schema }
 
-	# Registry-Tabelle sicherstellen (idempotent)
-	$installParams = @{ SqlInstance = $SqlInstance }
-	if ($SqlCredential) { $installParams['SqlCredential'] = $SqlCredential }
-	$mod = Get-Module -Name sqmPartitionTool
-	& $mod { param($p) Install-sqmPartitionMaintenanceProcs @p } $installParams | Out-Null
-
 	$action = "'$Schema.$Table' in sqm_PartitionRegistry eintragen/aktualisieren"
 	if (-not $PSCmdlet.ShouldProcess($Database, $action)) { return }
+
+	# Verteiler/Name sicherstellen, Alt-Eintraege uebernehmen, dann die passende Registry-Datenbank
+	$installParams = @{ SqlInstance = $SqlInstance; EnableException = $true }
+	if ($SqlCredential) { $installParams['SqlCredential'] = $SqlCredential }
+	if ($RegistryDatabase) { $installParams['RegistryDatabase'] = $RegistryDatabase }
+	Install-sqmPartitionMaintenanceProcs @installParams | Out-Null
+	$target = Resolve-sqmRegistryTarget $SqlInstance $Database '' $SqlCredential
+	Initialize-sqmRegistryDatabase $target $SqlCredential
 
 	$retValSql = if ($RetentionValue) { "$RetentionValue" } else { 'NULL' }
 	$retUnitSql = if ($RetentionUnit) { "N'$RetentionUnit'" } else { 'NULL' }
@@ -176,7 +182,7 @@ function Register-sqmPartitionTable
 	$surrFmtSql = if ($BoundaryType -eq 'Date') { 'NULL' } else { "N'$SurrogateDateFormat'" }
 
 	$mergeSql = @"
-MERGE master.dbo.sqm_PartitionRegistry AS tgt
+MERGE dbo.sqm_PartitionRegistry AS tgt
 USING (SELECT N'$Database' AS DatabaseName, N'$Schema' AS SchemaName, N'$Table' AS TableName) AS src
     ON tgt.DatabaseName = src.DatabaseName AND tgt.SchemaName = src.SchemaName AND tgt.TableName = src.TableName
 WHEN MATCHED THEN UPDATE SET
@@ -207,8 +213,9 @@ VALUES
 
 	try
 	{
-		Invoke-DbaQuery @connParams -Database master -Query $mergeSql -ErrorAction Stop
-		Invoke-sqmLogging -Message "$action - erfolgreich." -FunctionName $functionName -Level "INFO"
+		$tc = _sqmSqlParams $target.Instance $SqlCredential
+		Invoke-DbaQuery @tc -Database $target.Database -Query $mergeSql
+		Invoke-sqmLogging -Message "$action - erfolgreich ($($target.Instance) / $($target.Database))." -FunctionName $functionName -Level "INFO"
 	}
 	catch
 	{
@@ -217,21 +224,7 @@ VALUES
 		throw
 	}
 
-	# AlwaysOn: die Registry liegt in master und wird nicht repliziert - ohne Abgleich haette der neue
-	# Primary nach einem Failover den alten Stand (Tabelle unbekannt bzw. alte Retention). Daher wird
-	# automatisch auf alle Replikate uebertragen. -NoDelete: reiner Upsert, loescht nie Zeilen auf den Zielen.
-	if (-not $LocalOnly)
-	{
-		$syncParams = @{ SqlInstance = $SqlInstance; NoDelete = $true }
-		if ($SqlCredential) { $syncParams['SqlCredential'] = $SqlCredential }
-		$syncFailed = @(Sync-sqmPartitionRegistry @syncParams | Where-Object { $_.Status -like 'Failed*' })
-		foreach ($f in $syncFailed)
-		{
-			Write-Warning "Registry-Abgleich auf '$($f.TargetInstance)' fehlgeschlagen - Replikat hat den alten Stand! $($f.Status)"
-		}
-	}
-
-	$getParams = @{ SqlInstance = $SqlInstance; DatabaseName = $Database; SchemaName = $Schema; TableName = $Table }
+	$getParams = @{ SqlInstance = $target.Instance; DatabaseName = $Database; SchemaName = $Schema; TableName = $Table }
 	if ($SqlCredential) { $getParams['SqlCredential'] = $SqlCredential }
 	return Get-sqmPartitionRegistry @getParams
 }

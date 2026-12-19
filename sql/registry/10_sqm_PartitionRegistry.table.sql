@@ -1,18 +1,13 @@
--- ============================================================================
+﻿-- ============================================================================
 -- sqm_PartitionRegistry
--- Zentrale Metadaten-Tabelle fuer sqmPartitionTool: eine Zeile pro Tabelle,
--- die per Invoke-sqmTablePartitionConversion partitioniert und registriert
--- wurde. sqm_ExtendPartitionWindow und sqm_RetirePartitionWindow loopen ueber
--- IsActive=1 Zeilen dieser Tabelle - ein Job pro Instanz statt ein Job pro
--- partitionierter Tabelle.
--- Wird von Install-sqmPartitionMaintenanceProcs per CREATE-IF-NOT-EXISTS
--- deployed. Liegt in master (analog zu sqm_BackupExclude in sqmSQLTool).
+-- Eine Zeile pro partitionierter und zur Wartung registrierter Tabelle. Liegt in einer
+-- eigenen Datenbank (Standard: sqmAdmin), je Verfuegbarkeitsgruppe eine - sie wandert
+-- damit bei Failover, neuem Replikat und Restore mit und bleibt von Hersteller-Updates
+-- der Anwendungsdatenbank unberuehrt. Wird IN der Registry-Datenbank ausgefuehrt.
 -- ============================================================================
-IF NOT EXISTS (
-    SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'master.dbo.sqm_PartitionRegistry') AND type = 'U'
-)
+IF OBJECT_ID(N'dbo.sqm_PartitionRegistry', N'U') IS NULL
 BEGIN
-    CREATE TABLE master.dbo.sqm_PartitionRegistry
+    CREATE TABLE dbo.sqm_PartitionRegistry
     (
         RegistryId             INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_sqm_PartitionRegistry PRIMARY KEY,
         DatabaseName            SYSNAME       NOT NULL,
@@ -54,31 +49,5 @@ BEGIN
         LastRetentionRunAt        DATETIME2    NULL,
         CONSTRAINT UQ_sqm_PartitionRegistry_Table UNIQUE (DatabaseName, SchemaName, TableName)
     );
-END
-GO
-
--- Migrationspfad fuer bereits vor der Text/SurrogateDateFormat-Erweiterung angelegte Tabellen
--- (z.B. DEV02-Testinstallation) - CREATE TABLE oben greift dort nicht, da die Tabelle schon existiert.
-IF EXISTS (
-    SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'master.dbo.sqm_PartitionRegistry') AND type = 'U'
-)
-AND NOT EXISTS (
-    SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(N'master.dbo.sqm_PartitionRegistry') AND name = 'SurrogateDateFormat'
-)
-BEGIN
-    ALTER TABLE master.dbo.sqm_PartitionRegistry ADD SurrogateDateFormat VARCHAR(10) NULL;
-END
-GO
-
--- Migrationspfad fuer bereits vor der DataCompression-Erweiterung angelegte Registry-Tabellen.
-IF EXISTS (
-    SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'master.dbo.sqm_PartitionRegistry') AND type = 'U'
-)
-AND NOT EXISTS (
-    SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(N'master.dbo.sqm_PartitionRegistry') AND name = 'DataCompression'
-)
-BEGIN
-    ALTER TABLE master.dbo.sqm_PartitionRegistry ADD DataCompression VARCHAR(10) NOT NULL
-        CONSTRAINT DF_sqm_PartitionRegistry_DataCompression DEFAULT ('None');
 END
 GO

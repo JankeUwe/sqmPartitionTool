@@ -1107,6 +1107,23 @@
     $p6.Controls.Add($lbl6a); $p6.Controls.Add($num6Retention); $p6.Controls.Add($cmb6Unit)
     $p6.Controls.Add($chk6Archive)
     $p6.Controls.Add($lbl6b); $p6.Controls.Add($txt6ArchiveDb)
+
+    # Datenbank fuer die Wartungs-Registry - vorbelegt, mit dem auf der Instanz gespeicherten Namen
+    $lbl6Registry = New-Object System.Windows.Forms.Label
+    $lbl6Registry.Text = 'Registry Database:'
+    $lbl6Registry.Location = New-Object System.Drawing.Point(24, 224)
+    $lbl6Registry.AutoSize = $true
+    $lbl6Registry.ForeColor = $cDim
+    $txt6Registry = New-Object System.Windows.Forms.TextBox
+    $txt6Registry.Location = New-Object System.Drawing.Point(170, 220)
+    $txt6Registry.Size = New-Object System.Drawing.Size(200, 24)
+    $txt6Registry.BackColor = $cWindow
+    $txt6Registry.ForeColor = $cText
+    $txt6Registry.BorderStyle = 'FixedSingle'
+    $txt6Registry.Text = [string]$script:sqmPartitionModuleConfig.RegistryDatabase
+    $toolTip6Registry = New-Object System.Windows.Forms.ToolTip
+    $toolTip6Registry.SetToolTip($txt6Registry, 'Own database for the maintenance registry. It is created if missing. For a table in an availability group it is added to that group (with one database per group).')
+    $p6.Controls.Add($lbl6Registry); $p6.Controls.Add($txt6Registry)
     $p6.Controls.Add($lbl6CopyInfo)
     $p6.Controls.Add($lbl6TargetDb); $p6.Controls.Add($txt6TargetDb)
     $p6.Controls.Add($lbl6TargetTable); $p6.Controls.Add($txt6TargetTable)
@@ -1239,6 +1256,7 @@ ORDER BY KeyCount, i.index_id
             $lbl6Key.Visible = $false; $clb6Key.Visible = $false
             $chk6Retention.Visible = $false; $lbl6a.Visible = $false; $num6Retention.Visible = $false; $cmb6Unit.Visible = $false
             $chk6Archive.Visible = $false; $lbl6b.Visible = $false; $txt6ArchiveDb.Visible = $false
+            $lbl6Registry.Visible = $false; $txt6Registry.Visible = $false
             return
         }
 
@@ -1252,6 +1270,7 @@ ORDER BY KeyCount, i.index_id
         $retOn = (-not $migrateNow) -and $chk6Retention.Checked
         $lbl6a.Visible = $retOn; $num6Retention.Visible = $retOn; $cmb6Unit.Visible = $retOn; $chk6Archive.Visible = -not $migrateNow
         $archOn = $retOn -and $chk6Archive.Checked
+        $lbl6Registry.Visible = $retOn; $txt6Registry.Visible = $retOn
         $lbl6b.Visible = $migrateNow -or $archOn; $txt6ArchiveDb.Visible = $migrateNow -or $archOn
 
         # Archive-Database-Feld teilen sich beide Modi - Position haengt davon ab, ob der
@@ -1290,7 +1309,19 @@ ORDER BY KeyCount, i.index_id
         if ($script:step6PkCandidate) { $chk6Pk.Checked = $chk6MigrateNow.Checked }
         Set-Step6Mode
     })
-    $chk6Retention.Add_CheckedChanged({ Set-Step6Mode })
+    $chk6Retention.Add_CheckedChanged({
+        if ($chk6Retention.Checked -and -not $txt6Registry.Modified)
+        {
+            try
+            {
+                $registryCred = $null
+                if ($script:connParams.ContainsKey('SqlCredential')) { $registryCred = $script:connParams['SqlCredential'] }
+                $txt6Registry.Text = Get-sqmRegistryBaseName $script:wiz.SqlInstance $registryCred
+            }
+            catch { Add-Log "Registry database name could not be read, using '$($txt6Registry.Text)': $($_.Exception.Message)" }
+        }
+        Set-Step6Mode
+    })
     $chk6Archive.Add_CheckedChanged({ Set-Step6Mode })
     $rb6Transfer.Add_CheckedChanged({ Set-Step6Mode })
     $chk6Pk.Add_CheckedChanged({ Set-Step6Mode })
@@ -1418,6 +1449,7 @@ ORDER BY KeyCount, i.index_id
             if ($chk6Retention.Checked)
             {
                 $lines.Add("Automated Maintenance: Yes - Retention $($num6Retention.Value) $($cmb6Unit.SelectedItem)")
+                $lines.Add("Registry Database    : '$($txt6Registry.Text.Trim())'")
                 if ($chk6Archive.Checked) { $lines.Add("Archiving            : Yes -> '$($txt6ArchiveDb.Text.Trim())'") }
                 else { $lines.Add('Archiving            : No (delete only)') }
             }
@@ -1633,6 +1665,11 @@ ORDER BY KeyCount, i.index_id
             }
             if (Test-Step6PkActive) { $convParams['PrimaryKeyFromUniqueIndex'] = $script:step6PkCandidate.IndexName }
             if ($script:wiz.FilePath) { $convParams['FilePath'] = $script:wiz.FilePath }
+            # vor der Umwandlung speichern - sie traegt die Tabelle selbst schon in die Registry ein
+            if ($chk6Retention.Checked -and $txt6Registry.Text.Trim())
+            {
+                Move-sqmPartitionRegistry @cp -SqlInstance $script:wiz.SqlInstance -RegistryDatabase $txt6Registry.Text.Trim() -Confirm:$false -ErrorAction Stop | Out-Null
+            }
             $result = Invoke-sqmTablePartitionConversion @cp @convParams
             Add-Log "Conversion completed: $($result.PartitionCount) partition(s), status $($result.Status)."
             if ($result.PrimaryKeyCreated) { Add-Log "Primary key '$($result.PrimaryKeyCreated)' created (clustered, on the partition scheme)." }

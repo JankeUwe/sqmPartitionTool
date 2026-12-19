@@ -36,7 +36,7 @@
     5. Optional (-RemoveEmptyFilegroups): Filegroups des entfernten Schemes, die jetzt leer sind,
        werden samt Dateien entfernt (DBCC SHRINKFILE EMPTYFILE, REMOVE FILE, REMOVE FILEGROUP).
        Nie PRIMARY, die Standard-Filegroup oder die Ziel-Filegroup.
-    6. Der Eintrag in master.dbo.sqm_PartitionRegistry wird geloescht (ausser
+    6. Der Eintrag in der Registry wird geloescht (ausser
        -KeepRegistration), sonst wuerden die Wartungs-Jobs eine nicht mehr partitionierte Tabelle
        weiter bearbeiten wollen.
 
@@ -93,7 +93,7 @@
     anderen Editionen automatisch mit Warnung auf OFFLINE zurueck. Columnstore-Indizes werden
     immer offline neu aufgebaut.
 .PARAMETER KeepRegistration
-    Registry-Eintraege in master.dbo.sqm_PartitionRegistry nicht loeschen.
+    Registry-Eintraege in der Registry nicht loeschen.
 .PARAMETER TruncateData
     Tabelle vor dem Entfernen der Partitionierung leeren (TRUNCATE TABLE). Nur fuer Tabellen,
     deren Daten bereits in einer Archiv-Datenbank liegen, siehe DESCRIPTION.
@@ -276,14 +276,9 @@ ORDER BY i.index_id;
 		foreach ($ix in $partitionedIndexes) { if (-not $schemeIds.Contains([int]$ix.data_space_id)) { $schemeIds.Add([int]$ix.data_space_id) } }
 		if ($tbl.LobDataSpaceType -eq 'PS' -and -not $schemeIds.Contains([int]$tbl.lob_data_space_id)) { $schemeIds.Add([int]$tbl.lob_data_space_id) }
 
-		$registryRow = $null
-		$regQuery = @"
-IF OBJECT_ID(N'master.dbo.sqm_PartitionRegistry') IS NOT NULL
-    SELECT RegistryId, PartitionSchemeName, PartitionFunctionName
-    FROM master.dbo.sqm_PartitionRegistry
-    WHERE DatabaseName = N'$($Database -replace "'", "''")' AND SchemaName = N'$($Schema -replace "'", "''")' AND TableName = N'$($Table -replace "'", "''")';
-"@
-		$registryRow = Invoke-DbaQuery @connParams -Query $regQuery -ErrorAction Stop -EnableException -As PSObject | Select-Object -First 1
+		$regParams = @{ SqlInstance = $SqlInstance; DatabaseName = $Database; SchemaName = $Schema; TableName = $Table }
+		if ($SqlCredential) { $regParams['SqlCredential'] = $SqlCredential }
+		$registryRow = Get-sqmPartitionRegistry @regParams | Select-Object -First 1
 
 		if ($schemeIds.Count -eq 0 -and $registryRow)
 		{
@@ -820,10 +815,9 @@ SELECT
 		if ($unregistered) { $unregisteredTables.Add("$Schema.$Table") }
 		if ($droppedSchemes.Count -gt 0)
 		{
-			$schemeList = ($droppedSchemes | ForEach-Object { "N'$($_ -replace "'", "''")'" }) -join ', '
-			$dbLit = $Database -replace "'", "''"
-			$staleQuery = "IF OBJECT_ID(N'master.dbo.sqm_PartitionRegistry') IS NOT NULL SELECT SchemaName, TableName FROM master.dbo.sqm_PartitionRegistry WHERE DatabaseName = N'$dbLit' AND PartitionSchemeName IN ($schemeList) AND NOT (SchemaName = N'$($Schema -replace "'", "''")' AND TableName = N'$($Table -replace "'", "''")');"
-			$stale = @(Invoke-DbaQuery @connParams -Query $staleQuery -ErrorAction Stop -EnableException -As PSObject)
+			$allParams = @{ SqlInstance = $SqlInstance; DatabaseName = $Database }
+			if ($SqlCredential) { $allParams['SqlCredential'] = $SqlCredential }
+			$stale = @(Get-sqmPartitionRegistry @allParams | Where-Object { $droppedSchemes -contains $_.PartitionSchemeName -and -not ($_.SchemaName -eq $Schema -and $_.TableName -eq $Table) })
 			foreach ($sr in $stale)
 			{
 				if ($KeepRegistration)

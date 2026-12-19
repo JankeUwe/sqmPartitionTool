@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Deployt/aktualisiert die sqmPartitionTool-Infrastruktur (Registry-Tabelle + Wartungs-Prozeduren) in master.
+    Deployt/aktualisiert die sqmPartitionTool-Infrastruktur (Verteiler-Prozedur in master, Registry-Datenbank).
 
 .DESCRIPTION
     Liest alle .sql-Dateien aus dem sql\-Ordner des Moduls und fuehrt sie gegen master auf der
@@ -31,6 +31,9 @@ function Install-sqmPartitionMaintenanceProcs
 		[System.Management.Automation.PSCredential]$SqlCredential,
 
 		[Parameter(Mandatory = $false)]
+		[string]$RegistryDatabase,
+
+		[Parameter(Mandatory = $false)]
 		[switch]$EnableException
 	)
 
@@ -48,12 +51,7 @@ function Install-sqmPartitionMaintenanceProcs
 	$connParams = @{ SqlInstance = $SqlInstance }
 	if ($SqlCredential) { $connParams['SqlCredential'] = $SqlCredential }
 
-	# Deploy-Reihenfolge: Registry-Tabelle zuerst (Prozeduren verweisen darauf),
-	# danach alphabetisch alle uebrigen .sql-Dateien.
-	$files = Get-ChildItem -Path $sqlDir -Filter '*.sql' -File
-	$registryFile = $files | Where-Object { $_.Name -eq 'sqm_PartitionRegistry.table.sql' }
-	$otherFiles   = $files | Where-Object { $_.Name -ne 'sqm_PartitionRegistry.table.sql' } | Sort-Object Name
-	$orderedFiles = @($registryFile) + @($otherFiles) | Where-Object { $_ }
+	$orderedFiles = @(Get-ChildItem -Path $sqlDir -Filter '*.sql' -File | Sort-Object Name)
 
 	$allOk = $true
 	foreach ($file in $orderedFiles)
@@ -82,6 +80,12 @@ function Install-sqmPartitionMaintenanceProcs
 			Invoke-sqmLogging -Message "'$($file.Name)' auf '$SqlInstance' deployed." -FunctionName $functionName -Level "INFO"
 		}
 	}
+
+	# Alt-Eintraege uebernehmen (bzw. bei neuem Namen verschieben). Der Name wird dabei gespeichert.
+	$mp = @{ SqlInstance = $SqlInstance }
+	if ($SqlCredential) { $mp['SqlCredential'] = $SqlCredential }
+	if ($RegistryDatabase) { $mp['RegistryDatabase'] = $RegistryDatabase }
+	Move-sqmPartitionRegistry @mp -Confirm:$false -WhatIf:$false | Out-Null
 
 	return $allOk
 }
